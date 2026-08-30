@@ -1,4 +1,4 @@
-use crossbeam_channel::{Receiver, Sender};
+﻿use crossbeam_channel::{Receiver, Sender};
 use lympha_mesh::{mesh_section, PaddedBlocks, PADDED_SIZE};
 use lympha_protocol::ClientMessage;
 use lympha_render::camera::Camera;
@@ -7,6 +7,35 @@ use lympha_world::chunk::{Chunk, World};
 use lympha_world::{BlockPos, ChunkPos, SectionPos, WorldHeight, SECTION_SIZE};
 use std::collections::HashSet;
 use std::sync::Arc;
+
+pub struct Neighborhood {
+    pub columns: Vec<(ChunkPos, Arc<Chunk>)>,
+}
+
+impl Neighborhood {
+    pub fn build_padded(&self, pos: SectionPos) -> PaddedBlocks {
+        let origin = pos.block_origin();
+        let mut padded: PaddedBlocks = Box::new([0u16; PADDED_SIZE]);
+        for y in -1..=16i32 {
+            for z in -1..=16i32 {
+                for x in -1..=16i32 {
+                    let world_pos = BlockPos::new(origin.x + x, origin.y + y, origin.z + z);
+                    padded[lympha_mesh::padded_index(x, y, z)] =
+                        self.block_at(world_pos, world_pos.chunk());
+                }
+            }
+        }
+        padded
+    }
+
+    fn block_at(&self, pos: BlockPos, chunk: ChunkPos) -> u16 {
+        self.columns
+            .iter()
+            .find(|(column_pos, _)| *column_pos == chunk)
+            .map(|(_, chunk)| chunk.get_block(pos))
+            .unwrap_or(0)
+    }
+}
 
 pub struct RenderWorld {
     world: World,
@@ -184,21 +213,50 @@ impl RenderWorld {
             let dz = origin.z as f32 + 8.0 - camera_position.z;
             (dx * dx + dy * dy + dz * dz) as i64
         });
-        let job_count = sections.len().min(max_jobs);
-        let (jobs, rest) = sections.split_at(job_count);
-        for &pos in jobs {
-            let padded = self.build_padded(pos);
+        let mut deferred = Vec::new();
+        let mut scheduled = 0usize;
+        for pos in sections.into_iter() {
+            if scheduled >= max_jobs {
+                deferred.push(pos);
+                continue;
+            }
+            if self.meshing.contains(&pos) {
+                deferred.push(pos);
+                continue;
+            }
+            let Some(neighborhood) = self.snapshot_neighborhood(pos) else {
+                continue;
+            };
             self.meshing.insert(pos);
+            scheduled += 1;
             let registry = self.registry.clone();
             let results_tx = self.results_tx.clone();
             rayon::spawn(move || {
+                let padded = neighborhood.build_padded(pos);
                 let mesh = mesh_section(pos.block_origin(), &padded, &registry);
                 let _ = results_tx.send((pos, mesh));
             });
         }
-        for pos in rest {
-            self.dirty.insert(*pos);
+        for pos in deferred {
+            self.dirty.insert(pos);
         }
+    }
+
+    fn snapshot_neighborhood(&self, pos: SectionPos) -> Option<Neighborhood> {
+        let center = pos.to_chunk();
+        let mut columns = Vec::with_capacity(9);
+        for dz in -1..=1i32 {
+            for dx in -1..=1i32 {
+                if let Some(chunk) = self.world.column(ChunkPos::new(center.x + dx, center.z + dz))
+                {
+                    columns.push((ChunkPos::new(center.x + dx, center.z + dz), chunk));
+                }
+            }
+        }
+        if columns.is_empty() {
+            return None;
+        }
+        Some(Neighborhood { columns })
     }
 
     pub fn drain_mesh_results(&mut self) -> Vec<(SectionPos, lympha_mesh::SectionMesh)> {
@@ -210,21 +268,6 @@ impl RenderWorld {
         results
     }
 
-    fn build_padded(&self, pos: SectionPos) -> PaddedBlocks {
-        let origin = pos.block_origin();
-        let mut padded: PaddedBlocks = Box::new([0u16; PADDED_SIZE]);
-        for y in -1..=16i32 {
-            for z in -1..=16i32 {
-                for x in -1..=16i32 {
-                    let block = self
-                        .world
-                        .get_block(BlockPos::new(origin.x + x, origin.y + y, origin.z + z));
-                    padded[lympha_mesh::padded_index(x, y, z)] = block;
-                }
-            }
-        }
-        padded
-    }
 }
 
 fn horizontal_neighbors(pos: ChunkPos) -> [ChunkPos; 4] {

@@ -25,8 +25,7 @@ use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 const BASE_SENSITIVITY: f32 = 0.0022;
-const CHUNK_REQUEST_BUDGET: usize = 8;
-const MESH_JOBS_PER_FRAME: usize = 6;
+const CHUNK_REQUEST_BUDGET: usize = 12;
 const UNLOAD_INTERVAL: Duration = Duration::from_millis(500);
 const GRAVITY: f32 = 28.0;
 const JUMP_SPEED: f32 = 8.4;
@@ -378,8 +377,9 @@ impl Client {
             CHUNK_REQUEST_BUDGET,
             &self.to_server,
         );
+        let mesh_jobs = (self.render_world.dirty_count() / 4).clamp(4, 32);
         self.render_world
-            .schedule_meshes(self.camera.position, MESH_JOBS_PER_FRAME);
+            .schedule_meshes(self.camera.position, mesh_jobs);
         for (pos, mesh) in self.render_world.drain_mesh_results() {
             if let Some(renderer) = &mut self.renderer {
                 renderer.upload_section(pos, &mesh);

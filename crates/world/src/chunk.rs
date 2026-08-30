@@ -100,7 +100,7 @@ impl Chunk {
 #[derive(Clone, Default)]
 pub struct World {
     height: Option<WorldHeight>,
-    chunks: HashMap<ChunkPos, Chunk>,
+    chunks: HashMap<ChunkPos, std::sync::Arc<Chunk>>,
 }
 
 impl World {
@@ -115,28 +115,26 @@ impl World {
         self.height.unwrap_or(WorldHeight::new(256).unwrap())
     }
 
-    pub fn column(&self, pos: ChunkPos) -> Option<&Chunk> {
-        self.chunks.get(&pos)
-    }
-
-    pub fn column_mut(&mut self, pos: ChunkPos) -> Option<&mut Chunk> {
-        self.chunks.get_mut(&pos)
+    pub fn column(&self, pos: ChunkPos) -> Option<std::sync::Arc<Chunk>> {
+        self.chunks.get(&pos).cloned()
     }
 
     pub fn insert_column(&mut self, pos: ChunkPos, chunk: Chunk) {
-        self.chunks.insert(pos, chunk);
+        self.chunks.insert(pos, std::sync::Arc::new(chunk));
     }
 
-    pub fn remove_column(&mut self, pos: ChunkPos) -> Option<Chunk> {
-        self.chunks.remove(&pos)
+    pub fn remove_column(&mut self, pos: ChunkPos) {
+        self.chunks.remove(&pos);
     }
 
     pub fn contains_column(&self, pos: ChunkPos) -> bool {
         self.chunks.contains_key(&pos)
     }
 
-    pub fn columns(&self) -> impl Iterator<Item = (ChunkPos, &Chunk)> {
-        self.chunks.iter().map(|(pos, chunk)| (*pos, chunk))
+    pub fn columns(&self) -> impl Iterator<Item = (ChunkPos, std::sync::Arc<Chunk>)> {
+        self.chunks
+            .iter()
+            .map(|(pos, chunk)| (*pos, std::sync::Arc::clone(chunk)))
     }
 
     pub fn column_count(&self) -> usize {
@@ -159,7 +157,13 @@ impl World {
         }
         let pos_chunk = pos.chunk();
         if let Some(chunk) = self.chunks.get_mut(&pos_chunk) {
-            chunk.set_block(pos, block);
+            if let Some(unique) = std::sync::Arc::get_mut(chunk) {
+                unique.set_block(pos, block);
+            } else {
+                let mut clone = (**chunk).clone();
+                clone.set_block(pos, block);
+                *chunk = std::sync::Arc::new(clone);
+            }
         }
     }
 }

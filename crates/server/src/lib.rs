@@ -131,7 +131,7 @@ impl Server {
             }
             if self.last_autosave.elapsed() >= AUTOSAVE_INTERVAL {
                 self.last_autosave = Instant::now();
-                self.save_dirty_columns();
+                self.save_dirty_columns(8);
             }
             if let Some(remaining) = next_tick.checked_duration_since(Instant::now()) {
                 if remaining > SPIN_MARGIN {
@@ -166,7 +166,7 @@ impl Server {
                 }
             }
         }
-        self.save_dirty_columns();
+        self.save_dirty_columns(usize::MAX);
         tracing::info!(
             ticks = self.tick,
             columns = self.world.column_count(),
@@ -287,20 +287,28 @@ impl Server {
         PathBuf::from(&self.config.world.save_dir)
     }
 
-    fn save_dirty_columns(&mut self) {
+    fn save_dirty_columns(&mut self, max_columns: usize) {
         if self.dirty.is_empty() {
             return;
         }
         let dir = self.save_path();
-        let dirty: Vec<ChunkPos> = self.dirty.drain().collect();
         let mut saved = 0usize;
         let mut failed = Vec::new();
-        for pos in dirty {
+        let mut remaining = max_columns;
+        let candidates: Vec<ChunkPos> = self.dirty.drain().collect();
+        for pos in candidates {
+            if remaining == 0 {
+                self.dirty.insert(pos);
+                continue;
+            }
             let Some(chunk) = self.world.column(pos) else {
                 continue;
             };
-            match save_column(&dir, pos, chunk) {
-                Ok(()) => saved += 1,
+            match save_column(&dir, pos, &chunk) {
+                Ok(()) => {
+                    saved += 1;
+                    remaining -= 1;
+                }
                 Err(error) => {
                     tracing::error!(x = pos.x, z = pos.z, %error, "failed to save column");
                     failed.push(pos);
