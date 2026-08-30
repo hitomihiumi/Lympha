@@ -52,6 +52,61 @@ pub const TILE_STONE: TileId = 3;
 pub const TILE_SAND: TileId = 4;
 pub const TILE_SNOW: TileId = 5;
 pub const TILE_BEDROCK: TileId = 6;
+pub const TILE_PLANKS: TileId = 7;
+pub const TILE_WATER: TileId = 8;
+pub const TILE_TALL_GRASS: TileId = 9;
+
+pub fn tile_by_name(name: &str) -> Option<TileId> {
+    match name {
+        "grass_top" => Some(TILE_GRASS_TOP),
+        "grass_side" => Some(TILE_GRASS_SIDE),
+        "dirt" => Some(TILE_DIRT),
+        "stone" => Some(TILE_STONE),
+        "sand" => Some(TILE_SAND),
+        "snow" => Some(TILE_SNOW),
+        "bedrock" => Some(TILE_BEDROCK),
+        "planks" => Some(TILE_PLANKS),
+        "water" => Some(TILE_WATER),
+        "tall_grass" => Some(TILE_TALL_GRASS),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlockBox {
+    pub from: [f32; 3],
+    pub to: [f32; 3],
+}
+
+impl BlockBox {
+    pub const fn new(from: [f32; 3], to: [f32; 3]) -> Self {
+        Self { from, to }
+    }
+
+    pub const FULL: BlockBox = BlockBox::new([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+}
+
+#[derive(Debug, Clone)]
+pub enum BlockModel {
+    Cube,
+    Boxes(Vec<(BlockBox, [Option<TileId>; FACE_COUNT])>),
+    Cross(TileId),
+}
+
+impl BlockModel {
+    pub fn box_with_all_tiles(
+        bx: BlockBox,
+        tile: TileId,
+    ) -> (BlockBox, [Option<TileId>; FACE_COUNT]) {
+        (bx, [Some(tile); FACE_COUNT])
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderLayer {
+    Opaque,
+    Transparent,
+}
 
 use thiserror::Error;
 
@@ -68,6 +123,8 @@ pub struct BlockDef {
     pub opaque: bool,
     pub solid: bool,
     pub textures: [TileId; FACE_COUNT],
+    pub model: BlockModel,
+    pub render_layer: RenderLayer,
 }
 
 impl BlockDef {
@@ -84,7 +141,19 @@ impl BlockDef {
             opaque,
             solid,
             textures,
+            model: BlockModel::Cube,
+            render_layer: RenderLayer::Opaque,
         }
+    }
+
+    pub fn with_model(mut self, model: BlockModel) -> Self {
+        self.model = model;
+        self
+    }
+
+    pub fn with_render_layer(mut self, layer: RenderLayer) -> Self {
+        self.render_layer = layer;
+        self
     }
 
     fn uniform(id: u16, name: &'static str, tile: TileId) -> Self {
@@ -99,19 +168,6 @@ impl BlockDef {
         bottom: TileId,
     ) -> Self {
         Self::new(id, name, true, true, [side, side, top, bottom, side, side])
-    }
-}
-
-pub fn tile_by_name(name: &str) -> Option<TileId> {
-    match name {
-        "grass_top" => Some(TILE_GRASS_TOP),
-        "grass_side" => Some(TILE_GRASS_SIDE),
-        "dirt" => Some(TILE_DIRT),
-        "stone" => Some(TILE_STONE),
-        "sand" => Some(TILE_SAND),
-        "snow" => Some(TILE_SNOW),
-        "bedrock" => Some(TILE_BEDROCK),
-        _ => None,
     }
 }
 
@@ -130,6 +186,38 @@ impl BlockRegistry {
             BlockDef::uniform(4, "sand", TILE_SAND),
             BlockDef::uniform(5, "snow", TILE_SNOW),
             BlockDef::uniform(6, "bedrock", TILE_BEDROCK),
+            BlockDef::new(
+                7,
+                "water",
+                false,
+                false,
+                [TILE_WATER; FACE_COUNT],
+            )
+            .with_render_layer(RenderLayer::Transparent),
+            BlockDef::new(8, "slab_stone", false, true, [TILE_STONE; FACE_COUNT]).with_model(
+                BlockModel::Boxes(vec![BlockModel::box_with_all_tiles(
+                    BlockBox::new([0.0, 0.0, 0.0], [1.0, 0.5, 1.0]),
+                    TILE_STONE,
+                )]),
+            ),
+            BlockDef::new(9, "fence_wood", false, true, [TILE_PLANKS; FACE_COUNT]).with_model(
+                BlockModel::Boxes(vec![
+                    BlockModel::box_with_all_tiles(
+                        BlockBox::new([0.375, 0.0, 0.375], [0.625, 1.0, 0.625]),
+                        TILE_PLANKS,
+                    ),
+                    BlockModel::box_with_all_tiles(
+                        BlockBox::new([0.0, 0.75, 0.375], [1.0, 1.0, 0.625]),
+                        TILE_PLANKS,
+                    ),
+                    BlockModel::box_with_all_tiles(
+                        BlockBox::new([0.375, 0.75, 0.0], [0.625, 1.0, 1.0]),
+                        TILE_PLANKS,
+                    ),
+                ]),
+            ),
+            BlockDef::new(10, "tall_grass", false, false, [TILE_TALL_GRASS; FACE_COUNT])
+                .with_model(BlockModel::Cross(TILE_TALL_GRASS)),
         ];
         let mut by_name = std::collections::HashMap::new();
         for def in &defs {
@@ -201,9 +289,15 @@ mod tests {
     fn register_extends_registry_and_rejects_duplicates() {
         let mut registry = BlockRegistry::builtin();
         let id = registry
-            .register(BlockDef::new(0, "glow_brick", true, true, [TILE_STONE; FACE_COUNT]))
+            .register(BlockDef::new(
+                0,
+                "glow_brick",
+                true,
+                true,
+                [TILE_STONE; FACE_COUNT],
+            ))
             .expect("new block");
-        assert_eq!(id, BlockId(7));
+        assert_eq!(id, BlockId(11));
         assert_eq!(registry.by_name("glow_brick"), Some(id));
         assert_eq!(registry.name_of(id), "glow_brick");
         let dup = registry.register(BlockDef::new(0, "glow_brick", true, true, [0; FACE_COUNT]));
