@@ -2,9 +2,9 @@ use crossbeam_channel::{Receiver, Sender};
 use lympha_mesh::{mesh_section, PaddedBlocks, PADDED_SIZE};
 use lympha_protocol::ClientMessage;
 use lympha_render::camera::Camera;
-use lympha_world::block::BlockRegistry;
+use lympha_world::block::{BlockId, BlockRegistry};
 use lympha_world::chunk::{Chunk, World};
-use lympha_world::{ChunkPos, SectionPos, WorldHeight, BlockPos};
+use lympha_world::{BlockPos, ChunkPos, SectionPos, WorldHeight, SECTION_SIZE};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -44,6 +44,48 @@ impl RenderWorld {
 
     pub fn dirty_count(&self) -> usize {
         self.dirty.len()
+    }
+
+    pub fn block_at(&self, pos: BlockPos) -> u16 {
+        self.world.get_block(pos)
+    }
+
+    pub fn is_solid(&self, pos: BlockPos) -> bool {
+        self.registry.def(BlockId(self.world.get_block(pos))).solid
+    }
+
+    pub fn set_block(&mut self, pos: BlockPos, block: u16) {
+        self.world.set_block(pos, block);
+        let section = pos.section();
+        let sections = self.height.sections() as i32;
+        let insert = |dirty: &mut HashSet<SectionPos>, sp: SectionPos| {
+            if sp.y >= 0 && sp.y < sections {
+                dirty.insert(sp);
+            }
+        };
+        insert(&mut self.dirty, section);
+        let lx = pos.x.rem_euclid(SECTION_SIZE);
+        let ly = pos.y.rem_euclid(SECTION_SIZE);
+        let lz = pos.z.rem_euclid(SECTION_SIZE);
+        let (sx, sy, sz) = (section.x, section.y, section.z);
+        if lx == 0 {
+            insert(&mut self.dirty, SectionPos::new(sx - 1, sy, sz));
+        }
+        if lx == SECTION_SIZE - 1 {
+            insert(&mut self.dirty, SectionPos::new(sx + 1, sy, sz));
+        }
+        if ly == 0 {
+            insert(&mut self.dirty, SectionPos::new(sx, sy - 1, sz));
+        }
+        if ly == SECTION_SIZE - 1 {
+            insert(&mut self.dirty, SectionPos::new(sx, sy + 1, sz));
+        }
+        if lz == 0 {
+            insert(&mut self.dirty, SectionPos::new(sx, sy, sz - 1));
+        }
+        if lz == SECTION_SIZE - 1 {
+            insert(&mut self.dirty, SectionPos::new(sx, sy, sz + 1));
+        }
     }
 
     pub fn set_column(&mut self, pos: ChunkPos, blocks: Vec<u16>) {
@@ -192,6 +234,12 @@ fn horizontal_neighbors(pos: ChunkPos) -> [ChunkPos; 4] {
         ChunkPos::new(pos.x, pos.z + 1),
         ChunkPos::new(pos.x, pos.z - 1),
     ]
+}
+
+impl lympha_phys::SolidAt for RenderWorld {
+    fn solid_at(&self, pos: BlockPos) -> bool {
+        self.is_solid(pos)
+    }
 }
 
 #[cfg(test)]

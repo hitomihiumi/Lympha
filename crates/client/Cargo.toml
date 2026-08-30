@@ -12,6 +12,7 @@ egui-wgpu.workspace = true
 egui-winit.workspace = true
 glam.workspace = true
 lympha-core.workspace = true
+lympha-phys.workspace = true
 lympha-protocol.workspace = true
 lympha-render.workspace = true
 lympha-mesh.workspace = true

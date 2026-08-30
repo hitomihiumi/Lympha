@@ -59,7 +59,7 @@ pub fn raycast(
         f32::INFINITY
     };
 
-    let mut t = 0.0f32;
+    let mut t;
     loop {
         let from = BlockPos::new(x, y, z);
         if t_max_x < t_max_y && t_max_x < t_max_z {

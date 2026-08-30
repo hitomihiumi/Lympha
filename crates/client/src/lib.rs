@@ -9,6 +9,7 @@ use crossbeam_channel::{Receiver, Sender};
 use egui_wgpu::ScreenDescriptor;
 use glam::Vec3;
 use lympha_core::config::EngineConfig;
+use lympha_phys::RaycastHit;
 use lympha_protocol::{ClientMessage, ServerMessage};
 use lympha_render::camera::Camera;
 use lympha_render::{Renderer, UiFrame, UiLayer};
@@ -17,7 +18,7 @@ use lympha_world::WorldHeight;
 use render_world::RenderWorld;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
@@ -26,6 +27,13 @@ const BASE_SENSITIVITY: f32 = 0.0022;
 const CHUNK_REQUEST_BUDGET: usize = 8;
 const MESH_JOBS_PER_FRAME: usize = 6;
 const UNLOAD_INTERVAL: Duration = Duration::from_millis(500);
+const GRAVITY: f32 = 28.0;
+const JUMP_SPEED: f32 = 8.4;
+const TERMINAL_VELOCITY: f32 = 60.0;
+const EYE_HEIGHT: f32 = 1.62;
+const REACH: f32 = 5.0;
+const HOTBAR: [&str; 5] = ["stone", "dirt", "grass", "sand", "snow"];
+const PLAYER_SPAWN: Vec3 = Vec3::new(8.5, 200.0, 8.5);
 
 #[derive(Debug, Clone)]
 struct Settings {
@@ -34,9 +42,17 @@ struct Settings {
     fov: f32,
     vsync: bool,
     sensitivity: f32,
-    speed: f32,
+    walk_speed: f32,
+    fly_speed: f32,
     boost: f32,
+    flying: bool,
     tick_rate: u32,
+    hotbar_index: usize,
+}
+
+struct Player {
+    body: lympha_phys::KinematicBody,
+    on_ground: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -62,6 +78,7 @@ pub struct Client {
     world_height_blocks: u32,
     settings: Settings,
     sent_tick_rate: u32,
+    hotbar_ids: [u16; HOTBAR.len()],
     to_server: Sender<ClientMessage>,
     from_server: Receiver<ServerMessage>,
     started: Instant,
@@ -72,6 +89,8 @@ pub struct Client {
     egui_state: Option<egui_winit::State>,
     transparent_cursor: egui::CustomCursorImage,
     camera: Camera,
+    player: Player,
+    current_hit: Option<RaycastHit>,
     render_world: RenderWorld,
     keys: HashSet<PhysicalKey>,
     cursor_delta: (f64, f64),
@@ -87,6 +106,8 @@ pub struct Client {
     last_unload: Instant,
     stats_log: Instant,
     auto_close: Option<Instant>,
+    auto_dig_at_ms: Option<u64>,
+    auto_dig_done: bool,
 }
 
 impl Client {
@@ -124,16 +145,31 @@ impl Client {
             fov: 70.0,
             vsync: config.window.vsync,
             sensitivity: 1.0,
-            speed: 24.0,
+            walk_speed: 4.3,
+            fly_speed: 24.0,
             boost: 3.0,
+            flying: false,
             tick_rate: config.tick_rate,
+            hotbar_index: 0,
         };
+        let hotbar_ids = {
+            let registry = BlockRegistry::builtin();
+            let mut ids = [0u16; HOTBAR.len()];
+            for (slot, name) in HOTBAR.iter().enumerate() {
+                ids[slot] = registry.by_name(name).map_or(0, |id| id.0);
+            }
+            ids
+        };
+        let auto_dig_at_ms = std::env::var("LYMPHA_AUTO_DIG_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok());
         Self {
             base_title: config.window.title.clone(),
             window_size: (config.window.width, config.window.height),
             world_seed: config.world.seed,
             world_height_blocks: height.blocks(),
             sent_tick_rate: settings.tick_rate,
+            hotbar_ids,
             settings,
             to_server,
             from_server,
@@ -149,6 +185,11 @@ impl Client {
                 hotspot: [0, 0],
             },
             camera: Camera::default(),
+            player: Player {
+                body: lympha_phys::KinematicBody::new(PLAYER_SPAWN, 0.3, 1.8),
+                on_ground: false,
+            },
+            current_hit: None,
             render_world: RenderWorld::new(height, Arc::new(BlockRegistry::builtin())),
             keys: HashSet::new(),
             cursor_delta: (0.0, 0.0),
@@ -164,6 +205,8 @@ impl Client {
             last_unload: Instant::now(),
             stats_log: Instant::now(),
             auto_close,
+            auto_dig_at_ms,
+            auto_dig_done: false,
         }
     }
 
@@ -180,11 +223,15 @@ impl Client {
                 ServerMessage::ChunkData { pos, blocks } => {
                     self.render_world.set_column(pos, blocks);
                 }
+                ServerMessage::BlockUpdate { pos, block } => {
+                    tracing::info!(x = pos.x, y = pos.y, z = pos.z, block, "block update applied");
+                    self.render_world.set_block(pos, block);
+                }
             }
         }
     }
 
-    fn update_camera(&mut self, dt: f32) {
+    fn update_player(&mut self, dt: f32) {
         let sensitivity = BASE_SENSITIVITY * self.settings.sensitivity;
         self.camera.yaw += (self.cursor_delta.0 as f32) * sensitivity;
         self.camera.pitch -= (self.cursor_delta.1 as f32) * sensitivity;
@@ -192,36 +239,93 @@ impl Client {
         self.cursor_delta = (0.0, 0.0);
         self.camera.fov_y_degrees = self.settings.fov;
 
-        let mut movement = Vec3::ZERO;
-        let forward = self.camera.forward().normalize_or_zero();
-        let right = self.camera.right();
         let pressed =
             |keys: &HashSet<PhysicalKey>, code: KeyCode| keys.contains(&PhysicalKey::Code(code));
+        let yaw = self.camera.yaw;
+        let forward = Vec3::new(yaw.sin(), 0.0, -yaw.cos());
+        let right = Vec3::new(yaw.cos(), 0.0, yaw.sin());
+        let mut wish = Vec3::ZERO;
         if pressed(&self.keys, KeyCode::KeyW) {
-            movement += forward;
+            wish += forward;
         }
         if pressed(&self.keys, KeyCode::KeyS) {
-            movement -= forward;
+            wish -= forward;
         }
         if pressed(&self.keys, KeyCode::KeyD) {
-            movement += right;
+            wish += right;
         }
         if pressed(&self.keys, KeyCode::KeyA) {
-            movement -= right;
+            wish -= right;
         }
-        if pressed(&self.keys, KeyCode::Space) {
-            movement += Vec3::Y;
-        }
-        if pressed(&self.keys, KeyCode::ShiftLeft) || pressed(&self.keys, KeyCode::ShiftRight) {
-            movement -= Vec3::Y;
-        }
-        if movement.length_squared() > 0.0 {
-            let boost = if pressed(&self.keys, KeyCode::ControlLeft) {
-                self.settings.boost
+        let boost = if pressed(&self.keys, KeyCode::ControlLeft) {
+            self.settings.boost
+        } else {
+            1.0
+        };
+        let jump = pressed(&self.keys, KeyCode::Space);
+        let descend =
+            pressed(&self.keys, KeyCode::ShiftLeft) || pressed(&self.keys, KeyCode::ShiftRight);
+
+        if self.settings.flying {
+            if jump {
+                wish += Vec3::Y;
+            }
+            if descend {
+                wish -= Vec3::Y;
+            }
+            self.player.body.velocity = if wish.length_squared() > 0.0 {
+                wish.normalize() * self.settings.fly_speed * boost
             } else {
-                1.0
+                Vec3::ZERO
             };
-            self.camera.position += movement.normalize() * self.settings.speed * boost * dt;
+        } else {
+            if wish.length_squared() > 0.0 {
+                wish = wish.normalize();
+            }
+            let speed = self.settings.walk_speed * boost.min(2.0);
+            self.player.body.velocity.x = wish.x * speed;
+            self.player.body.velocity.z = wish.z * speed;
+            self.player.body.velocity.y -= GRAVITY * dt;
+            if self.player.body.velocity.y < -TERMINAL_VELOCITY {
+                self.player.body.velocity.y = -TERMINAL_VELOCITY;
+            }
+            if self.player.on_ground && jump {
+                self.player.body.velocity.y = JUMP_SPEED;
+            }
+        }
+
+        let outcome = self.player.body.sweep(dt, &self.render_world);
+        self.player.on_ground = outcome.on_ground;
+        self.camera.position = self.player.body.position + Vec3::new(0.0, EYE_HEIGHT, 0.0);
+
+        self.current_hit = lympha_phys::raycast(
+            self.camera.position,
+            self.camera.forward(),
+            REACH,
+            |pos| self.render_world.block_at(pos) != 0,
+        );
+
+        if let Some(delay_ms) = self.auto_dig_at_ms {
+            if !self.auto_dig_done && self.started.elapsed().as_millis() as u64 >= delay_ms {
+                self.auto_dig_done = true;
+                if let Some(hit) =
+                    lympha_phys::raycast(self.camera.position, Vec3::NEG_Y, 300.0, |pos| {
+                        self.render_world.block_at(pos) != 0
+                    })
+                {
+                    tracing::info!(
+                        x = hit.block.x,
+                        y = hit.block.y,
+                        z = hit.block.z,
+                        "auto dig: sending"
+                    );
+                    let _ = self
+                        .to_server
+                        .send(ClientMessage::SetBlock { pos: hit.block, block: 0 });
+                } else {
+                    tracing::warn!("auto dig: no block below spawn");
+                }
+            }
         }
     }
 
@@ -368,13 +472,18 @@ impl Client {
                                 .text("Чувствительность мыши"),
                         );
                         ui.add(
-                            egui::Slider::new(&mut settings.speed, 4.0..=100.0)
-                                .text("Скорость, блоков/с"),
+                            egui::Slider::new(&mut settings.walk_speed, 1.0..=20.0)
+                                .text("Скорость ходьбы, блоков/с"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut settings.fly_speed, 4.0..=100.0)
+                                .text("Скорость полёта, блоков/с"),
                         );
                         ui.add(
                             egui::Slider::new(&mut settings.boost, 1.0..=10.0)
                                 .text("Ускорение (Ctrl)"),
                         );
+                        ui.checkbox(&mut settings.flying, "Режим полёта (без гравитации)");
                     });
 
                 egui::CollapsingHeader::new("Мир и сервер")
@@ -418,7 +527,10 @@ impl Client {
                             ui.monospace(format!("{}", stats.tick));
                             ui.end_row();
                             ui.monospace("Колонок");
-                            ui.monospace(format!("{}", stats.chunks));
+                            ui.monospace(format!(
+                                "{} (в пути {})",
+                                stats.chunks, stats.pending
+                            ));
                             ui.end_row();
                             ui.monospace("Секций (мешей)");
                             ui.monospace(format!("{} (видно {})", stats.sections, stats.drawn));
@@ -441,6 +553,49 @@ impl Client {
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new("ESC — освободить мышь / выход").weak());
             });
+
+            egui::Area::new(egui::Id::new("hotbar"))
+                .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -16.0])
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        for (slot, name) in HOTBAR.iter().enumerate() {
+                            let selected = slot == settings.hotbar_index;
+                            let label = format!("{}\n{}", slot + 1, name);
+                            let mut button =
+                                egui::Button::new(egui::RichText::new(label).small());
+                            if selected {
+                                button = button.fill(egui::Color32::from_rgb(96, 160, 90));
+                            }
+                            if ui
+                                .add_sized([74.0, 44.0], button)
+                                .clicked()
+                            {
+                                settings.hotbar_index = slot;
+                            }
+                        }
+                    });
+                });
+
+            if settings.captured {
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Middle,
+                    egui::Id::new("crosshair"),
+                ));
+                let center = ctx
+                    .input(|input| input.raw.screen_rect.map(|rect| rect.center()))
+                    .unwrap_or(egui::Pos2::ZERO);
+                let size = 8.0;
+                let stroke =
+                    egui::Stroke::new(1.5, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210));
+                painter.line_segment(
+                    [center - egui::vec2(size, 0.0), center + egui::vec2(size, 0.0)],
+                    stroke,
+                );
+                painter.line_segment(
+                    [center - egui::vec2(0.0, size), center + egui::vec2(0.0, size)],
+                    stroke,
+                );
+            }
     }
 
     fn shutdown(&mut self, event_loop: &ActiveEventLoop) {
@@ -522,16 +677,50 @@ impl ApplicationHandler for Client {
                         } else {
                             self.shutdown(event_loop);
                         }
-                    } else if !egui_consumed {
-                        self.keys.insert(event.physical_key);
+                    } else {
+                        let hotbar_slot = match event.physical_key {
+                            PhysicalKey::Code(KeyCode::Digit1) => Some(0),
+                            PhysicalKey::Code(KeyCode::Digit2) => Some(1),
+                            PhysicalKey::Code(KeyCode::Digit3) => Some(2),
+                            PhysicalKey::Code(KeyCode::Digit4) => Some(3),
+                            PhysicalKey::Code(KeyCode::Digit5) => Some(4),
+                            _ => None,
+                        };
+                        if let Some(slot) = hotbar_slot {
+                            self.settings.hotbar_index = slot;
+                        } else if !egui_consumed {
+                            self.keys.insert(event.physical_key);
+                        }
                     }
                 }
                 ElementState::Released => {
                     self.keys.remove(&event.physical_key);
                 }
             },
-            WindowEvent::MouseInput { state: ElementState::Pressed, .. } => {
-                if !self.settings.captured && !egui_consumed {
+            WindowEvent::MouseInput { button, state: ElementState::Pressed, .. } => {
+                if self.settings.captured {
+                    let Some(hit) = self.current_hit else {
+                        return;
+                    };
+                    match button {
+                        MouseButton::Left => {
+                            let _ = self.to_server.send(ClientMessage::SetBlock {
+                                pos: hit.block,
+                                block: 0,
+                            });
+                        }
+                        MouseButton::Right => {
+                            let block = self.hotbar_ids[self.settings.hotbar_index];
+                            if block != 0 && !self.player.body.intersects_block(hit.adjacent) {
+                                let _ = self.to_server.send(ClientMessage::SetBlock {
+                                    pos: hit.adjacent,
+                                    block,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if !egui_consumed {
                     self.set_captured(true);
                 }
             }
@@ -564,7 +753,7 @@ impl ApplicationHandler for Client {
                 let dt = self.last_frame.elapsed().as_secs_f32().clamp(0.0, 0.1);
                 self.last_frame = Instant::now();
                 self.drain_server_messages();
-                self.update_camera(dt);
+                self.update_player(dt);
                 self.stream_chunks();
 
                 let snapshot = StatsSnapshot {
@@ -641,12 +830,17 @@ impl ApplicationHandler for Client {
                     size_in_pixels: [window.inner_size().width, window.inner_size().height],
                     pixels_per_point: full_output.pixels_per_point,
                 };
-                let mut ui_frame = UiFrame {
+                let ui_frame = UiFrame {
                     layer: ui_layer,
                     prims: &primitives,
                     screen,
                 };
-                if let Err(error) = renderer.render(&self.camera, Some(ui_frame)) {
+                let highlight = self
+                    .current_hit
+                    .map(|hit| [hit.block.x as f32, hit.block.y as f32, hit.block.z as f32]);
+                if let Err(error) =
+                    renderer.render(&self.camera, Some(ui_frame), highlight)
+                {
                     tracing::error!(%error, "render failed");
                 }
 

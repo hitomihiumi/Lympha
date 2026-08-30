@@ -1290,6 +1290,7 @@ dependencies = [
  "glam",
  "lympha-core",
  "lympha-mesh",
+ "lympha-phys",
  "lympha-protocol",
  "lympha-render",
  "lympha-world",
