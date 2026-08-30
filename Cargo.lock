@@ -1321,6 +1321,7 @@ dependencies = [
 name = "lympha-phys"
 version = "0.1.0"
 dependencies = [
+ "glam",
  "lympha-world",
 ]
 
@@ -1358,6 +1359,7 @@ name = "lympha-server"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
+ "flate2",
  "lympha-core",
  "lympha-protocol",
  "lympha-world",

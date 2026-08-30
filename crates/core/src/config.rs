@@ -50,6 +50,7 @@ impl Default for EngineConfig {
 pub struct WorldConfig {
     pub seed: u64,
     pub height: u32,
+    pub save_dir: String,
 }
 
 impl Default for WorldConfig {
@@ -57,6 +58,7 @@ impl Default for WorldConfig {
         Self {
             seed: 20260830,
             height: 256,
+            save_dir: "saves/default".to_string(),
         }
     }
 }

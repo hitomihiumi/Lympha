@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 crossbeam-channel.workspace = true
+flate2.workspace = true
 lympha-core.workspace = true
 lympha-protocol.workspace = true
 lympha-world.workspace = true
