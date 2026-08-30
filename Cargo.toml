@@ -38,6 +38,7 @@ egui-winit = "0.36"
 epaint = "0.36"
 flate2 = "1"
 glam = "0.33"
+mlua = { version = "0.12", features = ["lua54", "vendored"] }
 pollster = "0.4"
 rayon = "1"
 serde = { version = "1", features = ["derive"] }

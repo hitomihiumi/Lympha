@@ -53,43 +53,71 @@ pub const TILE_SAND: TileId = 4;
 pub const TILE_SNOW: TileId = 5;
 pub const TILE_BEDROCK: TileId = 6;
 
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum RegistryError {
+    #[error("block `{0}` is already registered")]
+    DuplicateName(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct BlockDef {
     pub id: BlockId,
-    pub name: &'static str,
+    pub name: String,
     pub opaque: bool,
     pub solid: bool,
     pub textures: [TileId; FACE_COUNT],
 }
 
 impl BlockDef {
-    const fn new(
+    pub fn new(
         id: u16,
-        name: &'static str,
+        name: impl Into<String>,
         opaque: bool,
         solid: bool,
         textures: [TileId; FACE_COUNT],
     ) -> Self {
         Self {
             id: BlockId(id),
-            name,
+            name: name.into(),
             opaque,
             solid,
             textures,
         }
     }
 
-    const fn uniform(id: u16, name: &'static str, tile: TileId) -> Self {
+    fn uniform(id: u16, name: &'static str, tile: TileId) -> Self {
         Self::new(id, name, true, true, [tile; FACE_COUNT])
     }
 
-    const fn top_sides_bottom(id: u16, name: &'static str, top: TileId, side: TileId, bottom: TileId) -> Self {
+    fn top_sides_bottom(
+        id: u16,
+        name: &'static str,
+        top: TileId,
+        side: TileId,
+        bottom: TileId,
+    ) -> Self {
         Self::new(id, name, true, true, [side, side, top, bottom, side, side])
+    }
+}
+
+pub fn tile_by_name(name: &str) -> Option<TileId> {
+    match name {
+        "grass_top" => Some(TILE_GRASS_TOP),
+        "grass_side" => Some(TILE_GRASS_SIDE),
+        "dirt" => Some(TILE_DIRT),
+        "stone" => Some(TILE_STONE),
+        "sand" => Some(TILE_SAND),
+        "snow" => Some(TILE_SNOW),
+        "bedrock" => Some(TILE_BEDROCK),
+        _ => None,
     }
 }
 
 pub struct BlockRegistry {
     defs: Vec<BlockDef>,
+    by_name: std::collections::HashMap<String, BlockId>,
 }
 
 impl BlockRegistry {
@@ -103,11 +131,29 @@ impl BlockRegistry {
             BlockDef::uniform(5, "snow", TILE_SNOW),
             BlockDef::uniform(6, "bedrock", TILE_BEDROCK),
         ];
-        Self { defs }
+        let mut by_name = std::collections::HashMap::new();
+        for def in &defs {
+            by_name.insert(def.name.clone(), def.id);
+        }
+        Self { defs, by_name }
+    }
+
+    pub fn register(&mut self, def: BlockDef) -> Result<BlockId, RegistryError> {
+        if self.by_name.contains_key(&def.name) {
+            return Err(RegistryError::DuplicateName(def.name));
+        }
+        let id = BlockId(self.defs.len() as u16);
+        self.by_name.insert(def.name.clone(), id);
+        self.defs.push(BlockDef { id, ..def });
+        Ok(id)
     }
 
     pub fn by_name(&self, name: &str) -> Option<BlockId> {
-        self.defs.iter().find(|d| d.name == name).map(|d| d.id)
+        self.by_name.get(name).copied()
+    }
+
+    pub fn name_of(&self, id: BlockId) -> &str {
+        &self.defs[id.0 as usize].name
     }
 
     #[inline]
@@ -149,5 +195,25 @@ mod tests {
         assert_eq!(registry.texture(grass, Face::PosY), TILE_GRASS_TOP);
         assert_eq!(registry.texture(grass, Face::NegY), TILE_DIRT);
         assert_eq!(registry.texture(grass, Face::PosX), TILE_GRASS_SIDE);
+    }
+
+    #[test]
+    fn register_extends_registry_and_rejects_duplicates() {
+        let mut registry = BlockRegistry::builtin();
+        let id = registry
+            .register(BlockDef::new(0, "glow_brick", true, true, [TILE_STONE; FACE_COUNT]))
+            .expect("new block");
+        assert_eq!(id, BlockId(7));
+        assert_eq!(registry.by_name("glow_brick"), Some(id));
+        assert_eq!(registry.name_of(id), "glow_brick");
+        let dup = registry.register(BlockDef::new(0, "glow_brick", true, true, [0; FACE_COUNT]));
+        assert!(matches!(dup, Err(RegistryError::DuplicateName(_))));
+    }
+
+    #[test]
+    fn tile_names_resolve() {
+        assert_eq!(tile_by_name("stone"), Some(TILE_STONE));
+        assert_eq!(tile_by_name("grass_side"), Some(TILE_GRASS_SIDE));
+        assert!(tile_by_name("unknown").is_none());
     }
 }
