@@ -1,0 +1,42 @@
+[ui]
+settings_title = "Lympha — Настройки"
+play = "▶  Играть (захват мыши)"
+release_mouse = "⏸  Освободить мышь (настройки)"
+
+section_graphics = "Графика"
+render_distance = "Прорисовка, чанки"
+fov = "Поле зрения, °"
+vsync = "VSync"
+
+section_controls = "Управление"
+sensitivity = "Чувствительность мыши"
+walk_speed = "Скорость ходьбы, блоков/с"
+fly_speed = "Скорость полёта, блоков/с"
+boost = "Ускорение (Ctrl)"
+flight = "Режим полёта (без гравитации)"
+
+section_world = "Мир и сервер"
+seed = "Seed"
+world_height = "Высота мира"
+world_blocks_suffix = "блоков"
+tick_rate = "Тикрейт сервера"
+
+section_stats = "Статистика"
+stat_fps = "FPS"
+stat_tps = "TPS"
+stat_tick = "Тик"
+stat_chunks = "Колонок"
+stat_pending_suffix = "в пути"
+stat_sections = "Секций (мешей)"
+stat_visible_prefix = "видно"
+stat_position = "Позиция"
+stat_look = "Взгляд"
+
+esc_hint = "ESC — освободить мышь / выход"
+
+[blocks]
+stone = "Камень"
+dirt = "Земля"
+grass = "Трава"
+sand = "Песок"
+snow = "Снег"

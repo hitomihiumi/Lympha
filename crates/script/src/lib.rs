@@ -169,6 +169,7 @@ impl ScriptHost {
             path: path.display().to_string(),
             source,
         })?;
+        let source = source.strip_prefix('\u{feff}').unwrap_or(&source).to_string();
 
         let env = self.lua.create_table().map_err(|source| ScriptError::Lua {
             r#mod: name.to_string(),

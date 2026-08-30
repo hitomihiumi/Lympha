@@ -1,4 +1,4 @@
-﻿pub mod render_world;
+pub mod render_world;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use crossbeam_channel::{Receiver, Sender};
 use egui_wgpu::ScreenDescriptor;
 use glam::Vec3;
 use lympha_core::config::EngineConfig;
+use lympha_core::localization::Localization;
 use lympha_phys::RaycastHit;
 use lympha_protocol::{ClientMessage, ServerMessage};
 use lympha_render::camera::Camera;
@@ -88,6 +89,7 @@ pub struct Client {
     egui_ctx: egui::Context,
     egui_state: Option<egui_winit::State>,
     transparent_cursor: egui::CustomCursorImage,
+    loc: Arc<Localization>,
     camera: Camera,
     player: Player,
     current_hit: Option<RaycastHit>,
@@ -114,13 +116,14 @@ impl Client {
     pub fn run(
         config: EngineConfig,
         registry: std::sync::Arc<BlockRegistry>,
+        loc: Arc<Localization>,
         to_server: Sender<ClientMessage>,
         from_server: Receiver<ServerMessage>,
     ) -> Result<()> {
         let event_loop =
             EventLoop::builder().build().context("failed to create event loop")?;
         event_loop.set_control_flow(ControlFlow::Poll);
-        let mut client = Client::new(config, registry, to_server, from_server);
+        let mut client = Client::new(config, registry, loc, to_server, from_server);
         event_loop
             .run_app(&mut client)
             .context("event loop terminated with error")?;
@@ -130,6 +133,7 @@ impl Client {
     fn new(
         config: EngineConfig,
         registry: std::sync::Arc<BlockRegistry>,
+        loc: Arc<Localization>,
         to_server: Sender<ClientMessage>,
         from_server: Receiver<ServerMessage>,
     ) -> Self {
@@ -185,6 +189,7 @@ impl Client {
                 size: [8, 8],
                 hotspot: [0, 0],
             },
+            loc,
             camera: Camera::default(),
             player: Player {
                 body: lympha_phys::KinematicBody::new(PLAYER_SPAWN, 0.3, 1.8),
@@ -431,81 +436,86 @@ impl Client {
 
     fn show_ui(
         ctx: &egui::Context,
+        loc: &Localization,
         settings: &mut Settings,
         stats: &StatsSnapshot,
         sent_tick_rate: &mut u32,
         to_server: &Sender<ClientMessage>,
     ) {
-        egui::Window::new("Lympha вЂ” РќР°СЃС‚СЂРѕР№РєРё")
+        egui::Window::new(loc.t("ui.settings_title"))
             .anchor(egui::Align2::LEFT_TOP, [16.0, 16.0])
             .default_width(320.0)
             .show(ctx, |ui| {
                 let play = !settings.captured;
                 let button = if play {
-                    egui::Button::new("в–¶  РРіСЂР°С‚СЊ (Р·Р°С…РІР°С‚ РјС‹С€Рё)")
+                    egui::Button::new(loc.t("ui.play"))
                 } else {
-                    egui::Button::new("вЏё  РћСЃРІРѕР±РѕРґРёС‚СЊ РјС‹С€СЊ (РЅР°СЃС‚СЂРѕР№РєРё)")
+                    egui::Button::new(loc.t("ui.release_mouse"))
                 };
                 if ui.add_sized([ui.available_width(), 34.0], button).clicked() {
                     settings.captured = play;
                 }
                 ui.add_space(4.0);
 
-                egui::CollapsingHeader::new("Р“СЂР°С„РёРєР°")
+                egui::CollapsingHeader::new(loc.t("ui.section_graphics"))
                     .default_open(true)
                     .show(ui, |ui| {
                         ui.add(
                             egui::Slider::new(&mut settings.render_distance, 2..=16)
-                                .text("РџСЂРѕСЂРёСЃРѕРІРєР°, С‡Р°РЅРєРё"),
+                                .text(loc.t("ui.render_distance")),
                         );
                         ui.add(
                             egui::Slider::new(&mut settings.fov, 30.0..=110.0)
-                                .text("РџРѕР»Рµ Р·СЂРµРЅРёСЏ, В°"),
+                                .text(loc.t("ui.fov")),
                         );
-                        ui.checkbox(&mut settings.vsync, "VSync");
+                        ui.checkbox(&mut settings.vsync, loc.t("ui.vsync"));
                     });
 
-                egui::CollapsingHeader::new("РЈРїСЂР°РІР»РµРЅРёРµ")
+                egui::CollapsingHeader::new(loc.t("ui.section_controls"))
                     .default_open(true)
                     .show(ui, |ui| {
                         ui.add(
                             egui::Slider::new(&mut settings.sensitivity, 0.2..=5.0)
-                                .text("Р§СѓРІСЃС‚РІРёС‚РµР»СЊРЅРѕСЃС‚СЊ РјС‹С€Рё"),
+                                .text(loc.t("ui.sensitivity")),
                         );
                         ui.add(
                             egui::Slider::new(&mut settings.walk_speed, 1.0..=20.0)
-                                .text("РЎРєРѕСЂРѕСЃС‚СЊ С…РѕРґСЊР±С‹, Р±Р»РѕРєРѕРІ/СЃ"),
+                                .text(loc.t("ui.walk_speed")),
                         );
                         ui.add(
                             egui::Slider::new(&mut settings.fly_speed, 4.0..=100.0)
-                                .text("РЎРєРѕСЂРѕСЃС‚СЊ РїРѕР»С‘С‚Р°, Р±Р»РѕРєРѕРІ/СЃ"),
+                                .text(loc.t("ui.fly_speed")),
                         );
                         ui.add(
                             egui::Slider::new(&mut settings.boost, 1.0..=10.0)
-                                .text("РЈСЃРєРѕСЂРµРЅРёРµ (Ctrl)"),
+                                .text(loc.t("ui.boost")),
                         );
-                        ui.checkbox(&mut settings.flying, "Р РµР¶РёРј РїРѕР»С‘С‚Р° (Р±РµР· РіСЂР°РІРёС‚Р°С†РёРё)");
+                        ui.checkbox(&mut settings.flying, loc.t("ui.flight"));
                     });
 
-                egui::CollapsingHeader::new("РњРёСЂ Рё СЃРµСЂРІРµСЂ")
+                egui::CollapsingHeader::new(loc.t("ui.section_world"))
                     .default_open(true)
                     .show(ui, |ui| {
                         egui::Grid::new("world_info")
                             .num_columns(2)
                             .show(ui, |ui| {
-                                ui.label("Seed");
+                                ui.label(loc.t("ui.seed"));
                                 ui.label(format!("{}", stats.seed));
                                 ui.end_row();
-                                ui.label("Р’С‹СЃРѕС‚Р° РјРёСЂР°");
-                                ui.label(format!("{} Р±Р»РѕРєРѕРІ", stats.world_height));
+                                ui.label(loc.t("ui.world_height"));
+                                ui.label(format!(
+                                    "{} {}",
+                                    stats.world_height,
+                                    loc.t("ui.world_blocks_suffix")
+                                ));
                                 ui.end_row();
                             });
                         let response = ui.add(
                             egui::Slider::new(&mut settings.tick_rate, 1..=120)
-                                .text("РўРёРєСЂРµР№С‚ СЃРµСЂРІРµСЂР°"),
+                                .text(loc.t("ui.tick_rate")),
                         );
-                        let committed = response.drag_stopped()
-                            || (response.changed() && !response.dragged());
+                        let committed =
+                            response.drag_stopped() || (response.changed() && !response.dragged());
                         if committed && settings.tick_rate != *sent_tick_rate {
                             *sent_tick_rate = settings.tick_rate;
                             let _ = to_server.send(ClientMessage::SetTickRate {
@@ -514,37 +524,43 @@ impl Client {
                         }
                     });
 
-                egui::CollapsingHeader::new("РЎС‚Р°С‚РёСЃС‚РёРєР°").show(ui, |ui| {
+                egui::CollapsingHeader::new(loc.t("ui.section_stats")).show(ui, |ui| {
                     egui::Grid::new("stats_grid")
                         .num_columns(2)
                         .show(ui, |ui| {
-                            ui.monospace("FPS");
+                            ui.monospace(loc.t("ui.stat_fps"));
                             ui.monospace(format!("{:.0}", stats.fps));
                             ui.end_row();
-                            ui.monospace("TPS");
+                            ui.monospace(loc.t("ui.stat_tps"));
                             ui.monospace(format!("{:.1}", stats.tps));
                             ui.end_row();
-                            ui.monospace("РўРёРє");
+                            ui.monospace(loc.t("ui.stat_tick"));
                             ui.monospace(format!("{}", stats.tick));
                             ui.end_row();
-                            ui.monospace("РљРѕР»РѕРЅРѕРє");
+                            ui.monospace(loc.t("ui.stat_chunks"));
                             ui.monospace(format!(
-                                "{} (РІ РїСѓС‚Рё {})",
-                                stats.chunks, stats.pending
+                                "{} ({})",
+                                stats.chunks,
+                                loc.t("ui.stat_pending_suffix")
                             ));
                             ui.end_row();
-                            ui.monospace("РЎРµРєС†РёР№ (РјРµС€РµР№)");
-                            ui.monospace(format!("{} (РІРёРґРЅРѕ {})", stats.sections, stats.drawn));
+                            ui.monospace(loc.t("ui.stat_sections"));
+                            ui.monospace(format!(
+                                "{} ({} {})",
+                                stats.sections,
+                                loc.t("ui.stat_visible_prefix"),
+                                stats.drawn
+                            ));
                             ui.end_row();
-                            ui.monospace("РџРѕР·РёС†РёСЏ");
+                            ui.monospace(loc.t("ui.stat_position"));
                             ui.monospace(format!(
                                 "{:.0}, {:.0}, {:.0}",
                                 stats.position[0], stats.position[1], stats.position[2]
                             ));
                             ui.end_row();
-                            ui.monospace("Р’Р·РіР»СЏРґ");
+                            ui.monospace(loc.t("ui.stat_look"));
                             ui.monospace(format!(
-                                "yaw {:.1}В°  pitch {:.1}В°",
+                                "yaw {:.1}\u{00b0}  pitch {:.1}\u{00b0}",
                                 stats.yaw_degrees, stats.pitch_degrees
                             ));
                             ui.end_row();
@@ -552,7 +568,7 @@ impl Client {
                 });
 
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new("ESC вЂ” РѕСЃРІРѕР±РѕРґРёС‚СЊ РјС‹С€СЊ / РІС‹С…РѕРґ").weak());
+                ui.label(egui::RichText::new(loc.t("ui.esc_hint")).weak());
             });
 
             egui::Area::new(egui::Id::new("hotbar"))
@@ -561,16 +577,13 @@ impl Client {
                     ui.horizontal(|ui| {
                         for (slot, name) in HOTBAR.iter().enumerate() {
                             let selected = slot == settings.hotbar_index;
-                            let label = format!("{}\n{}", slot + 1, name);
-                            let mut button =
-                                egui::Button::new(egui::RichText::new(label).small());
+                            let label =
+                                format!("{}\n{}", slot + 1, loc.t(&format!("blocks.{name}")));
+                            let mut button = egui::Button::new(egui::RichText::new(label).small());
                             if selected {
                                 button = button.fill(egui::Color32::from_rgb(96, 160, 90));
                             }
-                            if ui
-                                .add_sized([74.0, 44.0], button)
-                                .clicked()
-                            {
+                            if ui.add_sized([74.0, 44.0], button).clicked() {
                                 settings.hotbar_index = slot;
                             }
                         }
@@ -586,8 +599,10 @@ impl Client {
                     .input(|input| input.raw.screen_rect.map(|rect| rect.center()))
                     .unwrap_or(egui::Pos2::ZERO);
                 let size = 8.0;
-                let stroke =
-                    egui::Stroke::new(1.5, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210));
+                let stroke = egui::Stroke::new(
+                    1.5,
+                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210),
+                );
                 painter.line_segment(
                     [center - egui::vec2(size, 0.0), center + egui::vec2(size, 0.0)],
                     stroke,
@@ -598,7 +613,6 @@ impl Client {
                 );
             }
     }
-
     fn shutdown(&mut self, event_loop: &ActiveEventLoop) {
         tracing::info!("client requested shutdown");
         let _ = self.to_server.send(ClientMessage::Shutdown);
@@ -797,6 +811,7 @@ impl ApplicationHandler for Client {
                 let mut full_output = self.egui_ctx.run_ui(raw_input, |ui| {
                     Self::show_ui(
                         ui.ctx(),
+                        &self.loc,
                         &mut self.settings,
                         &snapshot,
                         &mut self.sent_tick_rate,

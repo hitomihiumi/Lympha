@@ -1,0 +1,42 @@
+[ui]
+settings_title = "Lympha — Settings"
+play = "▶  Play (capture mouse)"
+release_mouse = "⏸  Release mouse (settings)"
+
+section_graphics = "Graphics"
+render_distance = "Render distance, chunks"
+fov = "Field of view, °"
+vsync = "VSync"
+
+section_controls = "Controls"
+sensitivity = "Mouse sensitivity"
+walk_speed = "Walk speed, blocks/s"
+fly_speed = "Fly speed, blocks/s"
+boost = "Boost (Ctrl)"
+flight = "Flight mode (no gravity)"
+
+section_world = "World and server"
+seed = "Seed"
+world_height = "World height"
+world_blocks_suffix = "blocks"
+tick_rate = "Server tick rate"
+
+section_stats = "Statistics"
+stat_fps = "FPS"
+stat_tps = "TPS"
+stat_tick = "Tick"
+stat_chunks = "Columns"
+stat_pending_suffix = "in flight"
+stat_sections = "Sections (meshes)"
+stat_visible_prefix = "visible"
+stat_position = "Position"
+stat_look = "Look"
+
+esc_hint = "ESC — release mouse / quit"
+
+[blocks]
+stone = "Stone"
+dirt = "Dirt"
+grass = "Grass"
+sand = "Sand"
+snow = "Snow"

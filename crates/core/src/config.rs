@@ -46,6 +46,7 @@ impl Default for ModsConfig {
 pub struct EngineConfig {
     pub tick_rate: u32,
     pub render_distance: u32,
+    pub locale: String,
     pub window: WindowConfig,
     pub world: WorldConfig,
     pub mods: ModsConfig,
@@ -56,6 +57,7 @@ impl Default for EngineConfig {
         Self {
             tick_rate: 20,
             render_distance: 8,
+            locale: "ru".to_string(),
             window: WindowConfig::default(),
             world: WorldConfig::default(),
             mods: ModsConfig::default(),
@@ -106,10 +108,13 @@ impl EngineConfig {
         let path = path.as_ref();
         let displayed = path.display().to_string();
         match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).map_err(|source| ConfigError::Parse {
-                path: displayed,
-                source,
-            }),
+            Ok(text) => {
+                let text = strip_bom(&text);
+                toml::from_str(&text).map_err(|source| ConfigError::Parse {
+                    path: displayed,
+                    source,
+                })
+            }
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
                 let config = Self::default();
                 config.save(path)?;
@@ -131,6 +136,10 @@ impl EngineConfig {
     }
 }
 
+fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,5 +156,12 @@ mod tests {
     fn unknown_fields_are_rejected() {
         let result: Result<EngineConfig, _> = toml::from_str("tick_rate = 20\nnonsense = true\n");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn bom_prefixed_config_parses() {
+        let text = "\u{feff}tick_rate = 30\n";
+        let parsed: EngineConfig = toml::from_str(strip_bom(text)).unwrap();
+        assert_eq!(parsed.tick_rate, 30);
     }
 }
