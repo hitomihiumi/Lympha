@@ -112,14 +112,14 @@ fn vs_main(
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    var uv = input.uv;
-    uv.x = uv.x + time.x * 0.008;
-    uv.y = uv.y + time.x * 0.005;
-    let color = textureSample(atlas, atlas_sampler, uv);
+    let color = textureSample(atlas, atlas_sampler, input.uv);
     let distance = distance(input.world_position, uniforms.camera.xyz);
     let fog_start = uniforms.camera.w * 0.82;
     let fog = smoothstep(fog_start, uniforms.camera.w * 0.98, distance);
-    let shaded = color.rgb * input.light;
+    var shaded = color.rgb * input.light;
+    let shimmer = 0.88
+        + 0.12 * sin(time.x * 1.6 + input.world_position.x * 1.7 + input.world_position.z * 2.3);
+    shaded = shaded * shimmer;
     let sky = vec3<f32>(0.55, 0.75, 0.98);
     return vec4<f32>(mix(shaded, sky, fog), 0.72);
 }

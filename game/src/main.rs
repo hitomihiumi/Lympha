@@ -7,16 +7,59 @@ use lympha_protocol::{ClientMessage, ServerMessage};
 use lympha_script::ScriptHost;
 use lympha_server::Server;
 use lympha_world::block::BlockRegistry;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+fn find_resource_root() -> PathBuf {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.to_path_buf());
+            for _ in 0..3 {
+                if let Some(parent) = candidates.last().and_then(|p| p.parent()) {
+                    candidates.push(parent.to_path_buf());
+                }
+            }
+        }
+    }
+    for candidate in &candidates {
+        if candidate.join("assets").join("locales").is_dir() {
+            return candidate.clone();
+        }
+    }
+    candidates
+        .first()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn resolve(root: &Path, path: &str) -> PathBuf {
+    let as_path = Path::new(path);
+    if as_path.is_absolute() {
+        as_path.to_path_buf()
+    } else {
+        root.join(as_path)
+    }
+}
 
 fn main() -> Result<()> {
     lympha_core::logging::init();
+    let root = find_resource_root();
+    tracing::info!(root = %root.display(), "resource root");
     let config_path = std::env::args()
         .nth(1)
-        .unwrap_or_else(|| "config.toml".to_string());
-    let config = EngineConfig::load_or_create(&config_path)
-        .with_context(|| format!("config `{config_path}`"))?;
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("config.toml"));
+    let mut config = EngineConfig::load_or_create(&config_path).with_context(|| {
+        format!("config `{}`", config_path.display())
+    })?;
+    config.mods.dir = resolve(&root, &config.mods.dir).display().to_string();
+    config.world.save_dir = resolve(&root, &config.world.save_dir)
+        .display()
+        .to_string();
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "lympha starting");
 
     let host = ScriptHost::new(
@@ -46,9 +89,10 @@ fn main() -> Result<()> {
     let (to_server, from_client) = bounded::<ClientMessage>(1024);
     let (to_client, from_server) = bounded::<ServerMessage>(4096);
 
-    let loc = Arc::new(Localization::load_or_empty(
-        Path::new("assets/locales").join(format!("{}.toml", config.locale)),
-    ));
+    let loc = Arc::new(Localization::load_or_empty(resolve(
+        &root,
+        &format!("assets/locales/{}.toml", config.locale),
+    )));
     tracing::info!(
         locale = %config.locale,
         strings = loc.len(),
