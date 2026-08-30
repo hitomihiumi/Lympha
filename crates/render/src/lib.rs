@@ -106,7 +106,6 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let fog = smoothstep(fog_start, uniforms.camera.w * 0.98, distance);
     let sky = uniforms.sky.rgb;
     let shaded = color.rgb * lit;
-    let sky = vec3<f32>(0.55, 0.75, 0.98);
     return vec4<f32>(mix(shaded, sky, fog), 1.0);
 }
 "#;
@@ -184,7 +183,6 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let shimmer = 0.88
         + 0.12 * sin(time.x * 1.6 + input.world_position.x * 1.7 + input.world_position.z * 2.3);
     shaded = shaded * shimmer;
-    let sky = vec3<f32>(0.55, 0.75, 0.98);
     return vec4<f32>(mix(shaded, sky, fog), 0.72);
 }
 "#;
