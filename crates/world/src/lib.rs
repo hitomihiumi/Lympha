@@ -1,5 +1,6 @@
 pub mod block;
 pub mod chunk;
+pub mod daylight;
 pub mod terrain;
 
 pub const SECTION_SIZE: i32 = 16;

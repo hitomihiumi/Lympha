@@ -55,6 +55,9 @@ pub const TILE_BEDROCK: TileId = 6;
 pub const TILE_PLANKS: TileId = 7;
 pub const TILE_WATER: TileId = 8;
 pub const TILE_TALL_GRASS: TileId = 9;
+pub const TILE_LOG: TileId = 10;
+pub const TILE_LOG_TOP: TileId = 11;
+pub const TILE_LEAVES: TileId = 12;
 
 pub fn tile_by_name(name: &str) -> Option<TileId> {
     match name {
@@ -68,6 +71,9 @@ pub fn tile_by_name(name: &str) -> Option<TileId> {
         "planks" => Some(TILE_PLANKS),
         "water" => Some(TILE_WATER),
         "tall_grass" => Some(TILE_TALL_GRASS),
+        "log" => Some(TILE_LOG),
+        "log_top" => Some(TILE_LOG_TOP),
+        "leaves" => Some(TILE_LEAVES),
         _ => None,
     }
 }
@@ -225,6 +231,24 @@ impl BlockRegistry {
             ),
             BlockDef::new(10, "tall_grass", false, false, [TILE_TALL_GRASS; FACE_COUNT])
                 .with_model(BlockModel::Cross(TILE_TALL_GRASS)),
+            BlockDef {
+                id: BlockId(11),
+                name: "log".into(),
+                opaque: true,
+                solid: true,
+                textures: [
+                    TILE_LOG,
+                    TILE_LOG,
+                    TILE_LOG_TOP,
+                    TILE_LOG_TOP,
+                    TILE_LOG,
+                    TILE_LOG,
+                ],
+                model: BlockModel::Cube,
+                render_layer: RenderLayer::Opaque,
+                emissive: 0.0,
+            },
+            BlockDef::new(12, "leaves", false, true, [TILE_LEAVES; FACE_COUNT]),
         ];
         let mut by_name = std::collections::HashMap::new();
         for def in &defs {
@@ -304,7 +328,7 @@ mod tests {
                 [TILE_STONE; FACE_COUNT],
             ))
             .expect("new block");
-        assert_eq!(id, BlockId(11));
+        assert_eq!(id, BlockId(13));
         assert_eq!(registry.by_name("glow_brick"), Some(id));
         assert_eq!(registry.name_of(id), "glow_brick");
         let dup = registry.register(BlockDef::new(0, "glow_brick", true, true, [0; FACE_COUNT]));

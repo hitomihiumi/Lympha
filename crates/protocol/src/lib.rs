@@ -16,4 +16,5 @@ pub enum ServerMessage {
     TickReport { tick: u64, tps: f32 },
     ChunkData { pos: ChunkPos, blocks: Vec<u16> },
     BlockUpdate { pos: BlockPos, block: u16 },
+    TimeOfDay { fraction: f32 },
 }

@@ -13,6 +13,9 @@ pub const TILE_BEDROCK: u32 = 6;
 pub const TILE_PLANKS: u32 = 7;
 pub const TILE_WATER: u32 = 8;
 pub const TILE_TALL_GRASS: u32 = 9;
+pub const TILE_LOG: u32 = 10;
+pub const TILE_LOG_TOP: u32 = 11;
+pub const TILE_LEAVES: u32 = 12;
 
 fn speckle_hash(x: u32, y: u32, tile: u32) -> u32 {
     let mut h = x.wrapping_mul(374761393) ^ y.wrapping_mul(668265263) ^ tile.wrapping_mul(974634211);
@@ -91,7 +94,34 @@ pub fn placeholder_atlas() -> Vec<u8> {
             ([0, 0, 0], 0u8)
         }
     });
-    for tile in 10..(ATLAS_TILES * ATLAS_TILES) {
+    put_tile(&mut atlas, TILE_LOG, [104, 74, 42], 22, |x, _, color| {
+        if x == 0 || x == 7 || x == 12 {
+            *color = [78, 52, 28];
+        }
+    });
+    put_tile(&mut atlas, TILE_LOG_TOP, [166, 124, 76], 16, |x, y, color| {
+        let dx = (x as i32 - 7).abs();
+        let dy = (y as i32 - 7).abs();
+        if dx.max(dy) % 3 == 0 {
+            *color = [120, 84, 48];
+        }
+    });
+    put_tile_transparent(&mut atlas, TILE_LEAVES, |x, y| {
+        let hole = (speckle_hash(x, y, TILE_LEAVES) % 9) < 2;
+        if hole {
+            ([0, 0, 0], 0u8)
+        } else {
+            (
+                [
+                    52 + (speckle_hash(x, y, TILE_LEAVES + 7) % 36) as u8,
+                    118 + (speckle_hash(x, y + 3, TILE_LEAVES) % 30) as u8,
+                    46,
+                ],
+                255u8,
+            )
+        }
+    });
+    for tile in 13..(ATLAS_TILES * ATLAS_TILES) {
         put_tile(&mut atlas, tile, [255, 0, 255], 0, |x, y, color| {
             if (x / 4 + y / 4) % 2 == 0 {
                 *color = [0, 0, 0];

@@ -112,6 +112,7 @@ pub struct Client {
     fps: f32,
     tps: f32,
     tick: u64,
+    day_fraction: f32,
     rtt: Duration,
     next_ping_id: u64,
     last_ping: Instant,
@@ -218,6 +219,7 @@ impl Client {
             fps: 0.0,
             tps: 0.0,
             tick: 0,
+            day_fraction: 0.25,
             rtt: Duration::ZERO,
             next_ping_id: 0,
             last_ping: Instant::now(),
@@ -245,6 +247,9 @@ impl Client {
                 ServerMessage::BlockUpdate { pos, block } => {
                     tracing::info!(x = pos.x, y = pos.y, z = pos.z, block, "block update applied");
                     self.render_world.set_block(pos, block);
+                }
+                ServerMessage::TimeOfDay { fraction } => {
+                    self.day_fraction = fraction;
                 }
             }
         }
@@ -901,9 +906,21 @@ impl ApplicationHandler for Client {
                 let highlight = self
                     .current_hit
                     .map(|hit| [hit.block.x as f32, hit.block.y as f32, hit.block.z as f32]);
-                if let Err(error) =
-                    renderer.render(&self.camera, Some(ui_frame), highlight)
-                {
+                let daylight = lympha_world::daylight::compute(self.day_fraction);
+                let frame = lympha_render::FrameParams {
+                    camera: &self.camera,
+                    ui: Some(ui_frame),
+                    highlight,
+                    sky: daylight.sky,
+                    sun_dir: [
+                        daylight.sun_dir.x,
+                        daylight.sun_dir.y,
+                        daylight.sun_dir.z,
+                    ],
+                    light_intensity: daylight.intensity,
+                    ambient: daylight.ambient,
+                };
+                if let Err(error) = renderer.render(frame) {
                     tracing::error!(%error, "render failed");
                 }
 

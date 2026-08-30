@@ -18,7 +18,7 @@ use thiserror::Error;
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
-const SKY_COLOR: [f64; 4] = [0.55, 0.75, 0.98, 1.0];
+
 
 #[derive(Debug, Error)]
 pub enum RenderError {
@@ -38,6 +38,7 @@ struct Uniforms {
     camera: vec4<f32>,
     light_view_proj: mat4x4<f32>,
     params: vec4<f32>,
+    sky: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -103,6 +104,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let distance = distance(input.world_position, uniforms.camera.xyz);
     let fog_start = uniforms.camera.w * 0.82;
     let fog = smoothstep(fog_start, uniforms.camera.w * 0.98, distance);
+    let sky = uniforms.sky.rgb;
     let shaded = color.rgb * lit;
     let sky = vec3<f32>(0.55, 0.75, 0.98);
     return vec4<f32>(mix(shaded, sky, fog), 1.0);
@@ -115,6 +117,7 @@ struct Uniforms {
     camera: vec4<f32>,
     light_view_proj: mat4x4<f32>,
     params: vec4<f32>,
+    sky: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -174,6 +177,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let distance = distance(input.world_position, uniforms.camera.xyz);
     let fog_start = uniforms.camera.w * 0.82;
     let fog = smoothstep(fog_start, uniforms.camera.w * 0.98, distance);
+    let sky = uniforms.sky.rgb;
     let shadow = sample_shadow(input.shadow_position) * uniforms.params.x;
     let sun = mix(0.45, input.shade, max(shadow, 0.0));
     var shaded = color.rgb * (input.ao * sun);
@@ -230,10 +234,20 @@ struct FrameUniforms {
     camera: [f32; 4],
     light_view_proj: [[f32; 4]; 4],
     params: [f32; 4],
+    sky: [f32; 4],
+}
+
+pub struct FrameParams<'a, 'b> {
+    pub camera: &'a Camera,
+    pub ui: Option<UiFrame<'a, 'b>>,
+    pub highlight: Option<[f32; 3]>,
+    pub sky: [f32; 3],
+    pub sun_dir: [f32; 3],
+    pub light_intensity: f32,
+    pub ambient: f32,
 }
 
 const SHADOW_MAP_SIZE: u32 = 2048;
-const SUN_DIR: glam::Vec3 = glam::Vec3::new(-0.55, -1.0, -0.45);
 
 struct MeshBuffers {
     vertices: wgpu::Buffer,
@@ -974,21 +988,19 @@ impl Renderer {
         self.drawn_sections
     }
 
-    pub fn render(
-        &mut self,
-        camera: &Camera,
-        ui: Option<UiFrame<'_, '_>>,
-        highlight: Option<[f32; 3]>,
-    ) -> Result<(), RenderError> {
+    pub fn render(&mut self, frame_params: FrameParams<'_, '_>) -> Result<(), RenderError> {
+        let camera = frame_params.camera;
+        let ui = frame_params.ui;
+        let highlight = frame_params.highlight;
         if self.needs_reconfigure {
             self.needs_reconfigure = false;
             self.surface.configure(&self.device, &self.config);
         }
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+        let surface_frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(surface_frame) => surface_frame,
+            wgpu::CurrentSurfaceTexture::Suboptimal(surface_frame) => {
                 self.needs_reconfigure = true;
-                frame
+                surface_frame
             }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.needs_reconfigure = true;
@@ -1011,10 +1023,10 @@ impl Renderer {
             (camera.position.y / snap).floor() * snap,
             (camera.position.z / snap).floor() * snap,
         );
-        let sun_dir = SUN_DIR.normalize();
-        let light_eye = target - sun_dir * 260.0;
-        let light_view = glam::camera::rh::view::look_to_mat4(light_eye, sun_dir, glam::Vec3::Y);
         let extent = self.shadow_extent.max(64.0);
+        let sun = glam::Vec3::from(frame_params.sun_dir).normalize_or_zero();
+        let light_eye = target - sun * 260.0;
+        let light_view = glam::camera::rh::view::look_to_mat4(light_eye, sun, glam::Vec3::Y);
         let light_proj = glam::camera::rh::proj::directx::orthographic(
             -extent, extent, -extent, extent, 1.0, 640.0,
         );
@@ -1029,7 +1041,18 @@ impl Renderer {
                 camera.zfar,
             ],
             light_view_proj: light_view_proj.to_cols_array_2d(),
-            params: [if self.shadows_enabled { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            params: [
+                if self.shadows_enabled { 1.0 } else { 0.0 },
+                frame_params.light_intensity,
+                frame_params.ambient,
+                0.0,
+            ],
+            sky: [
+                frame_params.sky[0],
+                frame_params.sky[1],
+                frame_params.sky[2],
+                1.0,
+            ],
         };
         self.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
@@ -1045,7 +1068,7 @@ impl Renderer {
             );
         }
 
-        let view = frame
+        let view = surface_frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self
@@ -1105,10 +1128,10 @@ impl Renderer {
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: SKY_COLOR[0],
-                            g: SKY_COLOR[1],
-                            b: SKY_COLOR[2],
-                            a: SKY_COLOR[3],
+                            r: frame_params.sky[0] as f64,
+                            g: frame_params.sky[1] as f64,
+                            b: frame_params.sky[2] as f64,
+                            a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
                     },
@@ -1242,7 +1265,7 @@ impl Renderer {
         }
         self.drawn_sections = drawn;
         self.queue.submit([encoder.finish()]);
-        self.queue.present(frame);
+        self.queue.present(surface_frame);
         Ok(())
     }
 }

@@ -34,6 +34,7 @@ pub struct Server {
     generation_rx: crossbeam_channel::Receiver<(ChunkPos, Chunk)>,
     requested: HashSet<ChunkPos>,
     dirty: HashSet<ChunkPos>,
+    day_secs: f32,
     last_autosave: Instant,
     last_mods_scan: Instant,
     tick: u64,
@@ -48,6 +49,7 @@ impl Server {
         from_client: Receiver<ClientMessage>,
         to_client: Sender<ServerMessage>,
     ) -> Self {
+        let day_secs_start = 0.15 * config.day_length_secs.max(1) as f32;
         let height = WorldHeight::new(config.world.height).unwrap_or_else(|| {
             tracing::warn!(height = config.world.height, "invalid world height, using 256");
             WorldHeight::new(256).unwrap()
@@ -68,6 +70,7 @@ impl Server {
             generation_rx,
             requested: HashSet::new(),
             dirty: HashSet::new(),
+            day_secs: day_secs_start,
             last_autosave: Instant::now(),
             last_mods_scan: Instant::now(),
             tick: 0,
@@ -149,11 +152,21 @@ impl Server {
             }
             self.tick = self.tick.wrapping_add(1);
             window_ticks += 1;
+            self.day_secs += period.as_secs_f32();
             let elapsed = window_start.elapsed();
             if elapsed >= Duration::from_secs(1) {
                 let tps = window_ticks as f32 / elapsed.as_secs_f32();
                 window_ticks = 0;
                 window_start = Instant::now();
+                let day_len = self.config.day_length_secs.max(1) as f32;
+                let fraction = (self.day_secs / day_len) % 1.0;
+                if self
+                    .to_client
+                    .send(ServerMessage::TimeOfDay { fraction })
+                    .is_err()
+                {
+                    break;
+                }
                 if self
                     .to_client
                     .send(ServerMessage::TickReport {
