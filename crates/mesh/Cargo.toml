@@ -1,0 +1,9 @@
+[package]
+name = "lympha-mesh"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+lympha-world.workspace = true

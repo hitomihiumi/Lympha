@@ -1,0 +1,570 @@
+pub mod atlas;
+pub mod camera;
+pub mod frustum;
+pub mod ui;
+
+pub use crate::ui::UiLayer;
+
+use crate::camera::Camera;
+use crate::frustum::Frustum;
+use egui_wgpu::ScreenDescriptor;
+use glam::Vec3;
+use lympha_mesh::{BlockVertex, SectionMesh};
+use lympha_world::{ChunkPos, SectionPos, SECTION_SIZE};
+use std::collections::HashMap;
+use std::sync::Arc;
+use thiserror::Error;
+use wgpu::util::DeviceExt;
+use winit::window::Window;
+
+const SKY_COLOR: [f64; 4] = [0.55, 0.75, 0.98, 1.0];
+
+#[derive(Debug, Error)]
+pub enum RenderError {
+    #[error("no suitable graphics adapter found")]
+    NoAdapter,
+    #[error("surface is not supported by the selected adapter")]
+    UnsupportedSurface,
+    #[error("failed to create surface: {0}")]
+    CreateSurface(#[from] wgpu::CreateSurfaceError),
+    #[error("failed to request logical device: {0}")]
+    RequestDevice(#[from] wgpu::RequestDeviceError),
+}
+
+const TERRAIN_SHADER: &str = r#"
+struct Uniforms {
+    view_proj: mat4x4<f32>,
+    camera: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+@group(0) @binding(1) var atlas: texture_2d<f32>;
+@group(0) @binding(2) var atlas_sampler: sampler;
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) light: f32,
+    @location(2) world_position: vec3<f32>,
+};
+
+@vertex
+fn vs_main(
+    @location(0) position: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) light: f32,
+) -> VertexOutput {
+    var out: VertexOutput;
+    out.position = uniforms.view_proj * vec4<f32>(position, 1.0);
+    out.uv = uv;
+    out.light = light;
+    out.world_position = position;
+    return out;
+}
+
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    let color = textureSample(atlas, atlas_sampler, input.uv);
+    let distance = distance(input.world_position, uniforms.camera.xyz);
+    let fog_start = uniforms.camera.w * 0.82;
+    let fog = smoothstep(fog_start, uniforms.camera.w * 0.98, distance);
+    let shaded = color.rgb * input.light;
+    let sky = vec3<f32>(0.55, 0.75, 0.98);
+    return vec4<f32>(mix(shaded, sky, fog), 1.0);
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct FrameUniforms {
+    view_proj: [[f32; 4]; 4],
+    camera: [f32; 4],
+}
+
+struct SectionBuffers {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    index_count: u32,
+}
+
+#[derive(Default)]
+pub struct SectionStore {
+    sections: HashMap<SectionPos, SectionBuffers>,
+}
+
+impl SectionStore {
+    pub fn len(&self) -> usize {
+        self.sections.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sections.is_empty()
+    }
+}
+
+pub struct Renderer {
+    pub instance: wgpu::Instance,
+    pub adapter: wgpu::Adapter,
+    pub adapter_info: wgpu::AdapterInfo,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    needs_reconfigure: bool,
+    terrain_pipeline: wgpu::RenderPipeline,
+    terrain_bind_group: wgpu::BindGroup,
+    uniform_buffer: wgpu::Buffer,
+    depth_view: wgpu::TextureView,
+    store: SectionStore,
+    drawn_sections: usize,
+}
+
+pub struct UiFrame<'layer, 'prims> {
+    pub layer: &'layer mut UiLayer,
+    pub prims: &'prims [egui::ClippedPrimitive],
+    pub screen: ScreenDescriptor,
+}
+
+impl Renderer {
+    pub fn new(
+        window: Arc<Window>,
+        width: u32,
+        height: u32,
+        vsync: bool,
+    ) -> Result<Self, RenderError> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            flags: wgpu::InstanceFlags::default(),
+            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+            backend_options: wgpu::BackendOptions::default(),
+            display: None,
+        });
+        let surface = instance.create_surface(window)?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|_| RenderError::NoAdapter)?;
+        let adapter_info = adapter.get_info();
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
+        let mut config = surface
+            .get_default_config(&adapter, width.max(1), height.max(1))
+            .ok_or(RenderError::UnsupportedSurface)?;
+        config.present_mode = if vsync {
+            wgpu::PresentMode::AutoVsync
+        } else {
+            wgpu::PresentMode::AutoNoVsync
+        };
+        config.desired_maximum_frame_latency = 2;
+        surface.configure(&device, &config);
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lympha-terrain"),
+            source: wgpu::ShaderSource::Wgsl(TERRAIN_SHADER.into()),
+        });
+
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lympha-frame-uniforms"),
+            size: std::mem::size_of::<FrameUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let atlas_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lympha-atlas"),
+            size: wgpu::Extent3d {
+                width: atlas::ATLAS_PX,
+                height: atlas::ATLAS_PX,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let atlas_data = atlas::placeholder_atlas();
+        queue.write_texture(
+            atlas_texture.as_image_copy(),
+            &atlas_data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(atlas::ATLAS_PX * 4),
+                rows_per_image: Some(atlas::ATLAS_PX),
+            },
+            wgpu::Extent3d {
+                width: atlas::ATLAS_PX,
+                height: atlas::ATLAS_PX,
+                depth_or_array_layers: 1,
+            },
+        );
+        let atlas_view = atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("lympha-atlas-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lympha-terrain-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
+                            FrameUniforms,
+                        >() as u64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                    count: None,
+                },
+            ],
+        });
+        let terrain_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lympha-terrain-bg"),
+            layout: &bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&atlas_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&atlas_sampler),
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("lympha-terrain-pl"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let terrain_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("lympha-terrain-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<BlockVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            offset: 0,
+                            shader_location: 0,
+                            format: wgpu::VertexFormat::Float32x3,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 12,
+                            shader_location: 1,
+                            format: wgpu::VertexFormat::Float32x2,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 20,
+                            shader_location: 2,
+                            format: wgpu::VertexFormat::Float32,
+                        },
+                    ],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(config.format.into())],
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth24Plus,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let depth_view = create_depth_view(&device, config.width, config.height);
+        tracing::info!(
+            adapter = %adapter_info.name,
+            backend = ?adapter_info.backend,
+            format = ?config.format,
+            present_mode = ?config.present_mode,
+            "graphics context ready"
+        );
+        Ok(Self {
+            instance,
+            adapter,
+            adapter_info,
+            device,
+            queue,
+            surface,
+            config,
+            needs_reconfigure: false,
+            terrain_pipeline,
+            terrain_bind_group,
+            uniform_buffer,
+            depth_view,
+            store: SectionStore::default(),
+            drawn_sections: 0,
+        })
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.surface.configure(&self.device, &self.config);
+        self.depth_view = create_depth_view(&self.device, width, height);
+    }
+
+    pub fn set_vsync(&mut self, vsync: bool) {
+        let mode = if vsync {
+            wgpu::PresentMode::AutoVsync
+        } else {
+            wgpu::PresentMode::AutoNoVsync
+        };
+        if self.config.present_mode == mode {
+            return;
+        }
+        self.config.present_mode = mode;
+        self.surface.configure(&self.device, &self.config);
+        tracing::info!(present_mode = ?mode, "vsync updated");
+    }
+
+    pub fn upload_section(&mut self, pos: SectionPos, mesh: &SectionMesh) {
+        if mesh.is_empty() {
+            self.remove_section(pos);
+            return;
+        }
+        let vertices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&mesh.vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let indices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&mesh.indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        self.store.sections.insert(
+            pos,
+            SectionBuffers {
+                vertices,
+                indices,
+                index_count: mesh.indices.len() as u32,
+            },
+        );
+    }
+
+    pub fn remove_section(&mut self, pos: SectionPos) {
+        self.store.sections.remove(&pos);
+    }
+
+    pub fn remove_column(&mut self, pos: ChunkPos) {
+        self.store.sections.retain(|section, _| section.to_chunk() != pos);
+    }
+
+    pub fn section_count(&self) -> usize {
+        self.store.len()
+    }
+
+    pub fn surface_format(&self) -> wgpu::TextureFormat {
+        self.config.format
+    }
+
+    pub fn drawn_sections(&self) -> usize {
+        self.drawn_sections
+    }
+
+    pub fn render(
+        &mut self,
+        camera: &Camera,
+        ui: Option<UiFrame<'_, '_>>,
+    ) -> Result<(), RenderError> {
+        if self.needs_reconfigure {
+            self.needs_reconfigure = false;
+            self.surface.configure(&self.device, &self.config);
+        }
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                self.needs_reconfigure = true;
+                frame
+            }
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.needs_reconfigure = true;
+                return Ok(());
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return Ok(());
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                tracing::error!("surface validation error while acquiring frame");
+                return Ok(());
+            }
+        };
+        let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        let view_proj = camera.view_proj(aspect);
+        let uniforms = FrameUniforms {
+            view_proj: view_proj.to_cols_array_2d(),
+            camera: [
+                camera.position.x,
+                camera.position.y,
+                camera.position.z,
+                camera.zfar,
+            ],
+        };
+        self.queue
+            .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        let frustum = Frustum::from_view_proj(&view_proj);
+
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("lympha-frame"),
+            });
+        let mut drawn = 0usize;
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("lympha-terrain-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: SKY_COLOR[0],
+                            g: SKY_COLOR[1],
+                            b: SKY_COLOR[2],
+                            a: SKY_COLOR[3],
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.terrain_pipeline);
+            pass.set_bind_group(0, &self.terrain_bind_group, &[]);
+            for (pos, buffers) in self.store.sections.iter() {
+                if buffers.index_count == 0 {
+                    continue;
+                }
+                let origin = pos.block_origin();
+                let min = Vec3::new(
+                    origin.x as f32,
+                    origin.y as f32,
+                    origin.z as f32,
+                );
+                let max = min + Vec3::splat(SECTION_SIZE as f32);
+                if !frustum.contains_aabb(min, max) {
+                    continue;
+                }
+                drawn += 1;
+                pass.set_vertex_buffer(0, buffers.vertices.slice(..));
+                pass.set_index_buffer(buffers.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..buffers.index_count, 0, 0..1);
+            }
+        }
+        if let Some(frame) = ui {
+            frame
+                .layer
+                .update_buffers(&self.device, &self.queue, &mut encoder, frame.prims, &frame.screen);
+            {
+                let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("lympha-ui-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                let mut pass = pass.forget_lifetime();
+                frame.layer.render(&mut pass, frame.prims, &frame.screen);
+            }
+        }
+        self.drawn_sections = drawn;
+        self.queue.submit([encoder.finish()]);
+        self.queue.present(frame);
+        Ok(())
+    }
+}
+
+fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("lympha-depth"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth24Plus,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
+}

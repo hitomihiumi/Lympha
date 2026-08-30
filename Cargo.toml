@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/world",
+    "crates/mesh",
+    "crates/render",
+    "crates/phys",
+    "crates/script",
+    "crates/protocol",
+    "crates/server",
+    "crates/client",
+    "game",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+
+[workspace.dependencies]
+lympha-core = { path = "crates/core" }
+lympha-world = { path = "crates/world" }
+lympha-mesh = { path = "crates/mesh" }
+lympha-render = { path = "crates/render" }
+lympha-phys = { path = "crates/phys" }
+lympha-script = { path = "crates/script" }
+lympha-protocol = { path = "crates/protocol" }
+lympha-server = { path = "crates/server" }
+lympha-client = { path = "crates/client" }
+
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+crossbeam-channel = "0.5"
+egui = "0.36"
+egui-wgpu = "0.36"
+egui-winit = "0.36"
+epaint = "0.36"
+glam = "0.33"
+pollster = "0.4"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wgpu = "30.0"
+winit = "0.30"

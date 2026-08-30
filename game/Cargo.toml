@@ -1,0 +1,14 @@
+[package]
+name = "lympha"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+lympha-client.workspace = true
+lympha-core.workspace = true
+lympha-protocol.workspace = true
+lympha-server.workspace = true
+tracing.workspace = true

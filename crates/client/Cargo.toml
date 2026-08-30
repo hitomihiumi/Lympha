@@ -1,0 +1,21 @@
+[package]
+name = "lympha-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+glam.workspace = true
+lympha-core.workspace = true
+lympha-protocol.workspace = true
+lympha-render.workspace = true
+lympha-mesh.workspace = true
+lympha-world.workspace = true
+rayon.workspace = true
+tracing.workspace = true
+winit.workspace = true

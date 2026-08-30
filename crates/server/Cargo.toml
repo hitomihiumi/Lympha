@@ -1,0 +1,16 @@
+[package]
+name = "lympha-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+lympha-core.workspace = true
+lympha-protocol.workspace = true
+lympha-world.workspace = true
+rayon.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Media"] }
