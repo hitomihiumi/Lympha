@@ -5,4 +5,5 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+glam.workspace = true
 lympha-world.workspace = true

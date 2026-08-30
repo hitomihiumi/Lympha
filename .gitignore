@@ -2,3 +2,4 @@
 /config.toml
 /saves
 *.log
+.idea/
