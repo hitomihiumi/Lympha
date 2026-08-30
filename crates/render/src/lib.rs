@@ -74,6 +74,44 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 }
 "#;
 
+const HIGHLIGHT_SHADER: &str = r#"
+struct CameraUniforms {
+    view_proj: mat4x4<f32>,
+};
+struct BlockOrigin {
+    origin: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> camera: CameraUniforms;
+@group(1) @binding(0) var<uniform> block: BlockOrigin;
+
+@vertex
+fn vs_main(@location(0) corner: vec3<f32>) -> @builtin(position) vec4<f32> {
+    let inflated = corner * 1.004 - vec3<f32>(0.002);
+    return camera.view_proj * vec4<f32>(inflated + block.origin.xyz, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.02, 0.02, 0.02, 1.0);
+}
+"#;
+
+const CUBE_EDGE_VERTICES: [[f32; 3]; 24] = [
+    [0.0, 0.0, 0.0], [1.0, 0.0, 0.0],
+    [1.0, 0.0, 0.0], [1.0, 0.0, 1.0],
+    [1.0, 0.0, 1.0], [0.0, 0.0, 1.0],
+    [0.0, 0.0, 1.0], [0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0], [1.0, 1.0, 0.0],
+    [1.0, 1.0, 0.0], [1.0, 1.0, 1.0],
+    [1.0, 1.0, 1.0], [0.0, 1.0, 1.0],
+    [0.0, 1.0, 1.0], [0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+    [1.0, 0.0, 0.0], [1.0, 1.0, 0.0],
+    [1.0, 0.0, 1.0], [1.0, 1.0, 1.0],
+    [0.0, 0.0, 1.0], [0.0, 1.0, 1.0],
+];
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct FrameUniforms {
@@ -114,6 +152,11 @@ pub struct Renderer {
     terrain_pipeline: wgpu::RenderPipeline,
     terrain_bind_group: wgpu::BindGroup,
     uniform_buffer: wgpu::Buffer,
+    highlight_pipeline: wgpu::RenderPipeline,
+    highlight_camera_bg: wgpu::BindGroup,
+    highlight_offset_buffer: wgpu::Buffer,
+    highlight_offset_bg: wgpu::BindGroup,
+    highlight_verts: wgpu::Buffer,
     depth_view: wgpu::TextureView,
     store: SectionStore,
     drawn_sections: usize,
@@ -322,6 +365,112 @@ impl Renderer {
             cache: None,
         });
 
+        let highlight_camera_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("lympha-highlight-camera-bgl"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(64),
+                    },
+                    count: None,
+                }],
+            });
+        let highlight_offset_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("lympha-highlight-offset-bgl"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(16),
+                    },
+                    count: None,
+                }],
+            });
+        let highlight_camera_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lympha-highlight-camera-bg"),
+            layout: &highlight_camera_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+        });
+        let highlight_offset_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lympha-highlight-offset"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let highlight_offset_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lympha-highlight-offset-bg"),
+            layout: &highlight_offset_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: highlight_offset_buffer.as_entire_binding(),
+            }],
+        });
+        let highlight_verts =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("lympha-highlight-verts"),
+                contents: bytemuck::cast_slice(&CUBE_EDGE_VERTICES),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+        let highlight_module =
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("lympha-highlight"),
+                source: wgpu::ShaderSource::Wgsl(HIGHLIGHT_SHADER.into()),
+            });
+        let highlight_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("lympha-highlight-pl"),
+            bind_group_layouts: &[Some(&highlight_camera_bgl), Some(&highlight_offset_bgl)],
+            immediate_size: 0,
+        });
+        let highlight_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("lympha-highlight-pipeline"),
+            layout: Some(&highlight_layout),
+            vertex: wgpu::VertexState {
+                module: &highlight_module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 12,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[wgpu::VertexAttribute {
+                        offset: 0,
+                        shader_location: 0,
+                        format: wgpu::VertexFormat::Float32x3,
+                    }],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &highlight_module,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(config.format.into())],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth24Plus,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let depth_view = create_depth_view(&device, config.width, config.height);
         tracing::info!(
             adapter = %adapter_info.name,
@@ -342,6 +491,11 @@ impl Renderer {
             terrain_pipeline,
             terrain_bind_group,
             uniform_buffer,
+            highlight_pipeline,
+            highlight_camera_bg,
+            highlight_offset_buffer,
+            highlight_offset_bg,
+            highlight_verts,
             depth_view,
             store: SectionStore::default(),
             drawn_sections: 0,
@@ -421,6 +575,7 @@ impl Renderer {
         &mut self,
         camera: &Camera,
         ui: Option<UiFrame<'_, '_>>,
+        highlight: Option<[f32; 3]>,
     ) -> Result<(), RenderError> {
         if self.needs_reconfigure {
             self.needs_reconfigure = false;
@@ -458,6 +613,13 @@ impl Renderer {
         self.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         let frustum = Frustum::from_view_proj(&view_proj);
+        if let Some(origin) = highlight {
+            self.queue.write_buffer(
+                &self.highlight_offset_buffer,
+                0,
+                bytemuck::bytes_of(&[origin[0], origin[1], origin[2], 0.0f32]),
+            );
+        }
 
         let view = frame
             .texture
@@ -517,6 +679,13 @@ impl Renderer {
                 pass.set_vertex_buffer(0, buffers.vertices.slice(..));
                 pass.set_index_buffer(buffers.indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..buffers.index_count, 0, 0..1);
+            }
+            if highlight.is_some() {
+                pass.set_pipeline(&self.highlight_pipeline);
+                pass.set_bind_group(0, &self.highlight_camera_bg, &[]);
+                pass.set_bind_group(1, &self.highlight_offset_bg, &[]);
+                pass.set_vertex_buffer(0, self.highlight_verts.slice(..));
+                pass.draw(0..24, 0..1);
             }
         }
         if let Some(frame) = ui {
