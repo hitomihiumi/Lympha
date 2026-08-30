@@ -13,6 +13,7 @@ use lympha_mesh::{BlockVertex, SectionMesh};
 use lympha_world::{ChunkPos, SectionPos, SECTION_SIZE};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 use winit::window::Window;
@@ -65,12 +66,62 @@ fn vs_main(
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let color = textureSample(atlas, atlas_sampler, input.uv);
+    if (color.a < 0.05) {
+        discard;
+    }
     let distance = distance(input.world_position, uniforms.camera.xyz);
     let fog_start = uniforms.camera.w * 0.82;
     let fog = smoothstep(fog_start, uniforms.camera.w * 0.98, distance);
     let shaded = color.rgb * input.light;
     let sky = vec3<f32>(0.55, 0.75, 0.98);
     return vec4<f32>(mix(shaded, sky, fog), 1.0);
+}
+"#;
+
+const WATER_SHADER: &str = r#"
+struct Uniforms {
+    view_proj: mat4x4<f32>,
+    camera: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+@group(0) @binding(1) var atlas: texture_2d<f32>;
+@group(0) @binding(2) var atlas_sampler: sampler;
+@group(1) @binding(0) var<uniform> time: vec4<f32>;
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) light: f32,
+    @location(2) world_position: vec3<f32>,
+};
+
+@vertex
+fn vs_main(
+    @location(0) position: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) light: f32,
+) -> VertexOutput {
+    var out: VertexOutput;
+    out.position = uniforms.view_proj * vec4<f32>(position, 1.0);
+    out.uv = uv;
+    out.light = light;
+    out.world_position = position;
+    return out;
+}
+
+@fragment
+fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    var uv = input.uv;
+    uv.x = uv.x + time.x * 0.008;
+    uv.y = uv.y + time.x * 0.005;
+    let color = textureSample(atlas, atlas_sampler, uv);
+    let distance = distance(input.world_position, uniforms.camera.xyz);
+    let fog_start = uniforms.camera.w * 0.82;
+    let fog = smoothstep(fog_start, uniforms.camera.w * 0.98, distance);
+    let shaded = color.rgb * input.light;
+    let sky = vec3<f32>(0.55, 0.75, 0.98);
+    return vec4<f32>(mix(shaded, sky, fog), 0.72);
 }
 "#;
 
@@ -119,10 +170,16 @@ struct FrameUniforms {
     camera: [f32; 4],
 }
 
-struct SectionBuffers {
+struct MeshBuffers {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     index_count: u32,
+}
+
+#[derive(Default)]
+struct SectionBuffers {
+    opaque: Option<MeshBuffers>,
+    transparent: Option<MeshBuffers>,
 }
 
 #[derive(Default)]
@@ -152,6 +209,10 @@ pub struct Renderer {
     terrain_pipeline: wgpu::RenderPipeline,
     terrain_bind_group: wgpu::BindGroup,
     uniform_buffer: wgpu::Buffer,
+    water_pipeline: wgpu::RenderPipeline,
+    water_time_buffer: wgpu::Buffer,
+    water_time_bg: wgpu::BindGroup,
+    started: Instant,
     highlight_pipeline: wgpu::RenderPipeline,
     highlight_camera_bg: wgpu::BindGroup,
     highlight_offset_buffer: wgpu::Buffer,
@@ -472,6 +533,97 @@ impl Renderer {
         });
 
         let depth_view = create_depth_view(&device, config.width, config.height);
+        let water_time_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lympha-water-time"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let water_time_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lympha-water-time-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: std::num::NonZeroU64::new(16),
+                },
+                count: None,
+            }],
+        });
+        let water_time_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lympha-water-time-bg"),
+            layout: &water_time_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: water_time_buffer.as_entire_binding(),
+            }],
+        });
+        let water_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lympha-water"),
+            source: wgpu::ShaderSource::Wgsl(WATER_SHADER.into()),
+        });
+        let water_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("lympha-water-pl"),
+            bind_group_layouts: &[Some(&bind_group_layout), Some(&water_time_bgl)],
+            immediate_size: 0,
+        });
+        let water_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("lympha-water-pipeline"),
+            layout: Some(&water_layout),
+            vertex: wgpu::VertexState {
+                module: &water_module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<BlockVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            offset: 0,
+                            shader_location: 0,
+                            format: wgpu::VertexFormat::Float32x3,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 12,
+                            shader_location: 1,
+                            format: wgpu::VertexFormat::Float32x2,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 20,
+                            shader_location: 2,
+                            format: wgpu::VertexFormat::Float32,
+                        },
+                    ],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &water_module,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format.into(),
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth24Plus,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         tracing::info!(
             adapter = %adapter_info.name,
             backend = ?adapter_info.backend,
@@ -491,6 +643,10 @@ impl Renderer {
             terrain_pipeline,
             terrain_bind_group,
             uniform_buffer,
+            water_pipeline,
+            water_time_buffer,
+            water_time_bg,
+            started: Instant::now(),
             highlight_pipeline,
             highlight_camera_bg,
             highlight_offset_buffer,
@@ -531,24 +687,38 @@ impl Renderer {
             self.remove_section(pos);
             return;
         }
-        let vertices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: bytemuck::cast_slice(&mesh.vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let indices = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: bytemuck::cast_slice(&mesh.indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-        self.store.sections.insert(
-            pos,
-            SectionBuffers {
-                vertices,
-                indices,
-                index_count: mesh.indices.len() as u32,
-            },
-        );
+        let to_buffers = |data: &lympha_mesh::MeshData| -> Option<MeshBuffers> {
+            if data.is_empty() {
+                return None;
+            }
+            Some(MeshBuffers {
+                vertices: self
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: None,
+                        contents: bytemuck::cast_slice(&data.vertices),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+                indices: self
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: None,
+                        contents: bytemuck::cast_slice(&data.indices),
+                        usage: wgpu::BufferUsages::INDEX,
+                    }),
+                index_count: data.indices.len() as u32,
+            })
+        };
+        let entry = self
+            .store
+            .sections
+            .entry(pos)
+            .or_insert_with(SectionBuffers::default);
+        entry.opaque = to_buffers(&mesh.opaque);
+        entry.transparent = to_buffers(&mesh.transparent);
+        if entry.opaque.is_none() && entry.transparent.is_none() {
+            self.store.sections.remove(&pos);
+        }
     }
 
     pub fn remove_section(&mut self, pos: SectionPos) {
@@ -630,6 +800,7 @@ impl Renderer {
                 label: Some("lympha-frame"),
             });
         let mut drawn = 0usize;
+        let mut transparent_visible: Vec<(f32, &SectionBuffers)> = Vec::new();
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("lympha-terrain-pass"),
@@ -662,23 +833,40 @@ impl Renderer {
             pass.set_pipeline(&self.terrain_pipeline);
             pass.set_bind_group(0, &self.terrain_bind_group, &[]);
             for (pos, buffers) in self.store.sections.iter() {
-                if buffers.index_count == 0 {
+                if buffers
+                    .opaque
+                    .as_ref()
+                    .map(|b| b.index_count == 0)
+                    .unwrap_or(true)
+                    && buffers
+                        .transparent
+                        .as_ref()
+                        .map(|b| b.index_count == 0)
+                        .unwrap_or(true)
+                {
                     continue;
                 }
-                let origin = pos.block_origin();
+                let block_origin = pos.block_origin();
                 let min = Vec3::new(
-                    origin.x as f32,
-                    origin.y as f32,
-                    origin.z as f32,
+                    block_origin.x as f32,
+                    block_origin.y as f32,
+                    block_origin.z as f32,
                 );
                 let max = min + Vec3::splat(SECTION_SIZE as f32);
                 if !frustum.contains_aabb(min, max) {
                     continue;
                 }
-                drawn += 1;
-                pass.set_vertex_buffer(0, buffers.vertices.slice(..));
-                pass.set_index_buffer(buffers.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..buffers.index_count, 0, 0..1);
+                if let Some(opaque) = &buffers.opaque {
+                    drawn += 1;
+                    pass.set_vertex_buffer(0, opaque.vertices.slice(..));
+                    pass.set_index_buffer(opaque.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..opaque.index_count, 0, 0..1);
+                }
+                if let Some(_transparent) = &buffers.transparent {
+                    let center = min + Vec3::splat(SECTION_SIZE as f32 / 2.0);
+                    let distance = center.distance_squared(camera.position);
+                    transparent_visible.push((distance, buffers));
+                }
             }
             if highlight.is_some() {
                 pass.set_pipeline(&self.highlight_pipeline);
@@ -688,6 +876,50 @@ impl Renderer {
                 pass.draw(0..24, 0..1);
             }
         }
+        transparent_visible.sort_by(|a, b| b.0.total_cmp(&a.0));
+        {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("lympha-water-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            let mut pass = pass.forget_lifetime();
+            pass.set_pipeline(&self.water_pipeline);
+            pass.set_bind_group(0, &self.terrain_bind_group, &[]);
+            pass.set_bind_group(1, &self.water_time_bg, &[]);
+            for (_, buffers) in &transparent_visible {
+                if let Some(transparent) = &buffers.transparent {
+                    pass.set_vertex_buffer(0, transparent.vertices.slice(..));
+                    pass.set_index_buffer(transparent.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..transparent.index_count, 0, 0..1);
+                }
+            }
+        }
+
+        let elapsed = self.started.elapsed().as_secs_f32();
+        self.queue.write_buffer(
+            &self.water_time_buffer,
+            0,
+            bytemuck::bytes_of(&[elapsed, 0.0f32, 0.0, 0.0]),
+        );
         if let Some(frame) = ui {
             frame
                 .layer

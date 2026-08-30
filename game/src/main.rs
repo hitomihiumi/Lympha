@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+﻿use anyhow::{Context, Result};
 use crossbeam_channel::bounded;
 use lympha_client::Client;
 use lympha_core::config::EngineConfig;
@@ -19,7 +19,7 @@ fn main() -> Result<()> {
         .with_context(|| format!("config `{config_path}`"))?;
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "lympha starting");
 
-    let mut host = ScriptHost::new(
+    let host = ScriptHost::new(
         &config.mods.dir,
         config.mods.memory_limit_mb.saturating_mul(1024 * 1024),
     )

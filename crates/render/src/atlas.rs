@@ -10,6 +10,9 @@ pub const TILE_STONE: u32 = 3;
 pub const TILE_SAND: u32 = 4;
 pub const TILE_SNOW: u32 = 5;
 pub const TILE_BEDROCK: u32 = 6;
+pub const TILE_PLANKS: u32 = 7;
+pub const TILE_WATER: u32 = 8;
+pub const TILE_TALL_GRASS: u32 = 9;
 
 fn speckle_hash(x: u32, y: u32, tile: u32) -> u32 {
     let mut h = x.wrapping_mul(374761393) ^ y.wrapping_mul(668265263) ^ tile.wrapping_mul(974634211);
@@ -56,7 +59,39 @@ pub fn placeholder_atlas() -> Vec<u8> {
     put_tile(&mut atlas, TILE_SAND, [219, 205, 158], 18, |_, _, _| {});
     put_tile(&mut atlas, TILE_SNOW, [238, 242, 247], 10, |_, _, _| {});
     put_tile(&mut atlas, TILE_BEDROCK, [58, 58, 63], 46, |_, _, _| {});
-    for tile in 7..(ATLAS_TILES * ATLAS_TILES) {
+    put_tile(&mut atlas, TILE_PLANKS, [156, 110, 64], 20, |x, _, color| {
+        if x % 5 == 0 {
+            *color = [104, 70, 38];
+        }
+    });
+    put_tile(&mut atlas, TILE_WATER, [46, 88, 168], 14, |x, y, color| {
+        let wave = (x.wrapping_mul(3) ^ y.wrapping_mul(5)) % 7;
+        if wave == 0 {
+            *color = [86, 132, 208];
+        }
+    });
+    put_tile_transparent(&mut atlas, TILE_TALL_GRASS, |x, y| {
+        let blade = match x {
+            1..=3 => y >= 6,
+            6..=8 => y >= 3,
+            11..=13 => y >= 8,
+            _ => false,
+        } || (x == 5 && y >= 9)
+            || (x == 9 && y >= 5);
+        if blade {
+            (
+                [
+                    96 + (speckle_hash(x, y, TILE_TALL_GRASS) % 40) as u8,
+                    152,
+                    64,
+                ],
+                255u8,
+            )
+        } else {
+            ([0, 0, 0], 0u8)
+        }
+    });
+    for tile in 10..(ATLAS_TILES * ATLAS_TILES) {
         put_tile(&mut atlas, tile, [255, 0, 255], 0, |x, y, color| {
             if (x / 4 + y / 4) % 2 == 0 {
                 *color = [0, 0, 0];
@@ -66,18 +101,45 @@ pub fn placeholder_atlas() -> Vec<u8> {
     atlas
 }
 
+fn put_tile_transparent(
+    atlas: &mut Vec<u8>,
+    tile: u32,
+    paint: impl Fn(u32, u32) -> ([u8; 3], u8),
+) {
+    let tile_offset_x = (tile % ATLAS_TILES) * TILE_PX;
+    let tile_offset_y = (tile / ATLAS_TILES) * TILE_PX;
+    for y in 0..TILE_PX {
+        for x in 0..TILE_PX {
+            let (color, alpha) = paint(x, y);
+            let atlas_x = tile_offset_x + x;
+            let atlas_y = tile_offset_y + y;
+            let index = ((atlas_y * ATLAS_PX + atlas_x) * 4) as usize;
+            atlas[index..index + 3].copy_from_slice(&color);
+            atlas[index + 3] = alpha;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn atlas_has_full_opaque_coverage() {
+    fn atlas_channels_are_valid() {
         let atlas = placeholder_atlas();
         assert_eq!(atlas.len(), (ATLAS_PX * ATLAS_PX * 4) as usize);
         for (index, byte) in atlas.iter().enumerate() {
             if index % 4 == 3 {
-                assert_eq!(*byte, 255);
+                assert!(
+                    *byte == 255 || *byte == 0,
+                    "alpha must be binary, got {byte} at {index}"
+                );
             }
         }
+        let tall_grass_origin = ((TILE_TALL_GRASS % ATLAS_TILES)
+            * TILE_PX
+            * 4
+            + (TILE_TALL_GRASS / ATLAS_TILES) * TILE_PX * ATLAS_PX * 4) as usize;
+        assert_eq!(atlas[tall_grass_origin + 3], 0, "cutout tile has holes");
     }
 }

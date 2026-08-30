@@ -1,4 +1,4 @@
-use crate::block::BlockId;
+﻿use crate::block::BlockId;
 use crate::chunk::Chunk;
 use crate::{ChunkPos, WorldHeight};
 
@@ -11,6 +11,7 @@ pub struct TerrainBlocks {
     pub sand: BlockId,
     pub snow: BlockId,
     pub bedrock: BlockId,
+    pub water: BlockId,
 }
 
 impl TerrainBlocks {
@@ -23,6 +24,7 @@ impl TerrainBlocks {
             sand: registry.by_name("sand")?,
             snow: registry.by_name("snow")?,
             bedrock: registry.by_name("bedrock")?,
+            water: registry.by_name("water")?,
         })
     }
 }
@@ -36,6 +38,7 @@ pub struct TerrainGenerator {
 
 const SNOW_LEVEL: i32 = 100;
 const SAND_LEVEL: i32 = 52;
+const SEA_LEVEL: i32 = 44;
 
 impl TerrainGenerator {
     pub fn new(seed: u64, height: WorldHeight, blocks: TerrainBlocks) -> Self {
@@ -81,15 +84,19 @@ impl TerrainGenerator {
                     };
                     chunk.set_block(crate::BlockPos::new(wx, y, wz), block.0);
                 }
+                for y in (surface + 1)..=SEA_LEVEL {
+                    chunk.set_block(crate::BlockPos::new(wx, y, wz), self.blocks.water.0);
+                }
             }
         }
         chunk
     }
 
     pub fn surface_height(&self, x: i32, z: i32) -> i32 {
-        let continent = fbm2(x as f32 * 0.0045, z as f32 * 0.0045, self.seed ^ 0x1, 4);
+        let continent_raw = fbm2(x as f32 * 0.0045, z as f32 * 0.0045, self.seed ^ 0x1, 4);
+        let continent = ((continent_raw - 0.35) * 1.5).clamp(0.0, 1.0);
         let rough = fbm2(x as f32 * 0.025, z as f32 * 0.025, self.seed ^ 0x2, 4);
-        let height = 34.0 + continent * 74.0 + rough * 12.0;
+        let height = 30.0 + continent * 78.0 + rough * 12.0;
         height.clamp(1.0, (self.height.blocks() - 2) as f32) as i32
     }
 }
@@ -165,12 +172,42 @@ mod tests {
 
     #[test]
     fn generated_columns_have_bedrock_floor_and_air_ceiling() {
-        let generator = generator(42);
-        let chunk = generator.generate(ChunkPos::new(0, 0));
+        let terrain = generator(42);
+        let chunk = terrain.generate(ChunkPos::new(0, 0));
         assert_eq!(chunk.get_block(crate::BlockPos::new(5, 0, 5)), 6);
         assert_eq!(chunk.get_block(crate::BlockPos::new(5, 255, 5)), 0);
         assert!(!chunk.sections[0].is_empty());
         assert!(chunk.sections[15].is_empty());
+    }
+
+    #[test]
+    fn low_terrain_fills_with_sea_water() {
+        let terrain = generator(42);
+        let water = crate::block::BlockRegistry::builtin()
+            .by_name("water")
+            .unwrap()
+            .0;
+
+        let mut low_column = None;
+        'search: for cx in -64..=64 {
+            for cz in -64..=64 {
+                if terrain.surface_height(cx * 16 + 8, cz * 16 + 8) < SEA_LEVEL {
+                    low_column = Some(ChunkPos::new(cx, cz));
+                    break 'search;
+                }
+            }
+        }
+        let Some(pos) = low_column else {
+            panic!("expected at least one below-sea column in range");
+        };
+
+        let chunk = terrain.generate(pos);
+        let column = pos.block_origin();
+        assert_eq!(
+            chunk.get_block(crate::BlockPos::new(column.x + 8, SEA_LEVEL, column.z + 8)),
+            water,
+            "sea level must be filled with water"
+        );
     }
 
     #[test]

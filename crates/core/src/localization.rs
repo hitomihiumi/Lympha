@@ -1,6 +1,5 @@
-use serde::Deserialize;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -95,6 +94,7 @@ impl Localization {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn write_loc(dir: &Path, name: &str, content: &str) -> PathBuf {
         let path = dir.join(name);

@@ -15,7 +15,7 @@ use lympha_protocol::{ClientMessage, ServerMessage};
 use lympha_render::camera::Camera;
 use lympha_render::{Renderer, UiFrame, UiLayer};
 use lympha_world::block::BlockRegistry;
-use lympha_world::WorldHeight;
+use lympha_world::{BlockPos, WorldHeight};
 use render_world::RenderWorld;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -33,7 +33,16 @@ const JUMP_SPEED: f32 = 8.4;
 const TERMINAL_VELOCITY: f32 = 60.0;
 const EYE_HEIGHT: f32 = 1.62;
 const REACH: f32 = 5.0;
-const HOTBAR: [&str; 5] = ["stone", "dirt", "grass", "sand", "snow"];
+const HOTBAR: [&str; 8] = [
+    "stone",
+    "dirt",
+    "grass",
+    "sand",
+    "snow",
+    "slab_stone",
+    "fence_wood",
+    "tall_grass",
+];
 const PLAYER_SPAWN: Vec3 = Vec3::new(8.5, 200.0, 8.5);
 
 #[derive(Debug, Clone)]
@@ -80,6 +89,7 @@ pub struct Client {
     settings: Settings,
     sent_tick_rate: u32,
     hotbar_ids: [u16; HOTBAR.len()],
+    water_id: u16,
     to_server: Sender<ClientMessage>,
     from_server: Receiver<ServerMessage>,
     started: Instant,
@@ -165,6 +175,7 @@ impl Client {
             }
             ids
         };
+        let water_id = registry.by_name("water").map_or(u16::MAX, |id| id.0);
         let auto_dig_at_ms = std::env::var("LYMPHA_AUTO_DIG_MS")
             .ok()
             .and_then(|value| value.parse::<u64>().ok());
@@ -175,6 +186,7 @@ impl Client {
             world_height_blocks: height.blocks(),
             sent_tick_rate: settings.tick_rate,
             hotbar_ids,
+            water_id,
             settings,
             to_server,
             from_server,
@@ -272,6 +284,7 @@ impl Client {
         let descend =
             pressed(&self.keys, KeyCode::ShiftLeft) || pressed(&self.keys, KeyCode::ShiftRight);
 
+        let submerged = self.is_submerged();
         if self.settings.flying {
             if jump {
                 wish += Vec3::Y;
@@ -288,15 +301,21 @@ impl Client {
             if wish.length_squared() > 0.0 {
                 wish = wish.normalize();
             }
-            let speed = self.settings.walk_speed * boost.min(2.0);
+            let speed = self.settings.walk_speed * boost.min(2.0) * if submerged { 0.6 } else { 1.0 };
             self.player.body.velocity.x = wish.x * speed;
             self.player.body.velocity.z = wish.z * speed;
-            self.player.body.velocity.y -= GRAVITY * dt;
-            if self.player.body.velocity.y < -TERMINAL_VELOCITY {
-                self.player.body.velocity.y = -TERMINAL_VELOCITY;
+            let water_gravity = if submerged { GRAVITY * 0.25 } else { GRAVITY };
+            self.player.body.velocity.y -= water_gravity * dt;
+            let terminal = if submerged { -4.0 } else { -TERMINAL_VELOCITY };
+            if self.player.body.velocity.y < terminal {
+                self.player.body.velocity.y = terminal;
             }
-            if self.player.on_ground && jump {
-                self.player.body.velocity.y = JUMP_SPEED;
+            if jump {
+                if submerged {
+                    self.player.body.velocity.y = 3.2;
+                } else if self.player.on_ground {
+                    self.player.body.velocity.y = JUMP_SPEED;
+                }
             }
         }
 
@@ -333,6 +352,23 @@ impl Client {
                 }
             }
         }
+    }
+
+    fn is_submerged(&self) -> bool {
+        let feet = self.player.body.position;
+        let head = feet + Vec3::new(0.0, EYE_HEIGHT, 0.0);
+        let feet_block = BlockPos::new(
+            feet.x.floor() as i32,
+            feet.y.floor() as i32,
+            feet.z.floor() as i32,
+        );
+        let head_block = BlockPos::new(
+            head.x.floor() as i32,
+            head.y.floor() as i32,
+            head.z.floor() as i32,
+        );
+        self.render_world.block_at(feet_block) == self.water_id
+            || self.render_world.block_at(head_block) == self.water_id
     }
 
     fn stream_chunks(&mut self) {
@@ -539,8 +575,9 @@ impl Client {
                             ui.end_row();
                             ui.monospace(loc.t("ui.stat_chunks"));
                             ui.monospace(format!(
-                                "{} ({})",
+                                "{} ({} {})",
                                 stats.chunks,
+                                stats.pending,
                                 loc.t("ui.stat_pending_suffix")
                             ));
                             ui.end_row();
@@ -699,6 +736,9 @@ impl ApplicationHandler for Client {
                             PhysicalKey::Code(KeyCode::Digit3) => Some(2),
                             PhysicalKey::Code(KeyCode::Digit4) => Some(3),
                             PhysicalKey::Code(KeyCode::Digit5) => Some(4),
+                            PhysicalKey::Code(KeyCode::Digit6) => Some(5),
+                            PhysicalKey::Code(KeyCode::Digit7) => Some(6),
+                            PhysicalKey::Code(KeyCode::Digit8) => Some(7),
                             _ => None,
                         };
                         if let Some(slot) = hotbar_slot {
