@@ -1,9 +1,8 @@
 ﻿use lympha_world::block::{tile_by_name, BlockDef, TileId, FACE_COUNT};
 use lympha_world::BlockPos;
 use mlua::{HookTriggers, Lua, LuaOptions, StdLib};
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use thiserror::Error;
 
@@ -59,8 +58,8 @@ struct BlockEvents {
     on_place: Option<mlua::Function>,
 }
 
-type PendingCommands = Rc<RefCell<Vec<(i32, i32, i32, String)>>>;
-type SharedBlockDefs = Rc<RefCell<Vec<LuaBlockDef>>>;
+type PendingCommands = Arc<Mutex<Vec<(i32, i32, i32, String)>>>;
+type SharedBlockDefs = Arc<Mutex<Vec<LuaBlockDef>>>;
 
 pub struct ScriptHost {
     lua: Lua,
@@ -76,7 +75,7 @@ impl ScriptHost {
     pub fn new(dir: impl AsRef<Path>, memory_limit_bytes: u64) -> Result<Self, ScriptError> {
         let mods_dir = dir.as_ref().to_path_buf();
         let lua = Self::create_vm(memory_limit_bytes)?;
-        let pending_commands: PendingCommands = Rc::new(RefCell::new(Vec::new()));
+        let pending_commands: PendingCommands = Arc::new(Mutex::new(Vec::new()));
         let world_snapshot = lua
             .create_table()
             .map_err(|source| ScriptError::Lua {
@@ -92,7 +91,7 @@ impl ScriptHost {
             mods_dir,
             memory_limit: memory_limit_bytes,
         };
-        let shared_defs: SharedBlockDefs = Rc::new(RefCell::new(Vec::new()));
+        let shared_defs: SharedBlockDefs = Arc::new(Mutex::new(Vec::new()));
         let files = Self::list_mod_files(&host.mods_dir);
         for (path, modified) in files {
             let name = path
@@ -105,7 +104,7 @@ impl ScriptHost {
                 Err(error) => tracing::error!(%error, "failed to load lua mod"),
             }
         }
-        host.block_defs = shared_defs.borrow().clone();
+        host.block_defs = shared_defs.lock().expect("block defs").clone();
         Ok(host)
     }
 
@@ -274,7 +273,7 @@ impl ScriptHost {
         let api = lua.create_table().map_err(err)?;
 
         {
-            let shared_defs = Rc::clone(shared_defs);
+            let shared_defs = Arc::clone(shared_defs);
             let block_events = block_events.clone();
             let register_block = lua
                 .create_function(
@@ -295,7 +294,7 @@ impl ScriptHost {
                         });
                         let solid: bool = def.get("solid").unwrap_or(true);
                         let opaque: bool = def.get("opaque").unwrap_or(true);
-                        shared_defs.borrow_mut().push(LuaBlockDef {
+                        shared_defs.lock().expect("block defs").push(LuaBlockDef {
                             name: name.clone(),
                             textures: [tile; FACE_COUNT],
                             solid,
@@ -327,14 +326,14 @@ impl ScriptHost {
         }
 
         {
-            let pending = Rc::clone(&self.pending_commands);
+            let pending = Arc::clone(&self.pending_commands);
             let set_block = lua
                 .create_function(
                     move |_, (pos, block_name): (mlua::Table, String)| {
                         let x: i32 = pos.get("x")?;
                         let y: i32 = pos.get("y")?;
                         let z: i32 = pos.get("z")?;
-                        pending.borrow_mut().push((x, y, z, block_name));
+                        pending.lock().expect("script commands").push((x, y, z, block_name));
                         Ok(())
                     },
                 )
@@ -445,7 +444,7 @@ impl ScriptHost {
     }
 
     pub fn take_commands(&mut self) -> Vec<ScriptCommand> {
-        let raw = std::mem::take(&mut *self.pending_commands.borrow_mut());
+        let raw = std::mem::take(&mut *self.pending_commands.lock().expect("script commands"));
         raw.into_iter()
             .map(|(x, y, z, block_name)| ScriptCommand {
                 pos: BlockPos::new(x, y, z),

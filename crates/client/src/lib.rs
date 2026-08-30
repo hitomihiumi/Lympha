@@ -1,4 +1,4 @@
-pub mod render_world;
+﻿pub mod render_world;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -113,13 +113,14 @@ pub struct Client {
 impl Client {
     pub fn run(
         config: EngineConfig,
+        registry: std::sync::Arc<BlockRegistry>,
         to_server: Sender<ClientMessage>,
         from_server: Receiver<ServerMessage>,
     ) -> Result<()> {
         let event_loop =
             EventLoop::builder().build().context("failed to create event loop")?;
         event_loop.set_control_flow(ControlFlow::Poll);
-        let mut client = Client::new(config, to_server, from_server);
+        let mut client = Client::new(config, registry, to_server, from_server);
         event_loop
             .run_app(&mut client)
             .context("event loop terminated with error")?;
@@ -128,6 +129,7 @@ impl Client {
 
     fn new(
         config: EngineConfig,
+        registry: std::sync::Arc<BlockRegistry>,
         to_server: Sender<ClientMessage>,
         from_server: Receiver<ServerMessage>,
     ) -> Self {
@@ -153,7 +155,6 @@ impl Client {
             hotbar_index: 0,
         };
         let hotbar_ids = {
-            let registry = BlockRegistry::builtin();
             let mut ids = [0u16; HOTBAR.len()];
             for (slot, name) in HOTBAR.iter().enumerate() {
                 ids[slot] = registry.by_name(name).map_or(0, |id| id.0);
@@ -190,7 +191,7 @@ impl Client {
                 on_ground: false,
             },
             current_hit: None,
-            render_world: RenderWorld::new(height, Arc::new(BlockRegistry::builtin())),
+            render_world: RenderWorld::new(height, registry),
             keys: HashSet::new(),
             cursor_delta: (0.0, 0.0),
             last_frame: Instant::now(),
@@ -381,9 +382,9 @@ impl Client {
         if let Err(error) = window.set_cursor_grab(mode) {
             tracing::warn!(%error, "failed to set cursor grab");
         }
-        // Курсор остаётся видимым: в winit 0.30 Confined+Hidden зажимает курсор
-        // в пиксель 1x1 в центре, из-за чего CursorMoved перестаёт приходить.
-        // Центрирование выполняется вручную на каждое событие мыши.
+        // РљСѓСЂСЃРѕСЂ РѕСЃС‚Р°С‘С‚СЃСЏ РІРёРґРёРјС‹Рј: РІ winit 0.30 Confined+Hidden Р·Р°Р¶РёРјР°РµС‚ РєСѓСЂСЃРѕСЂ
+        // РІ РїРёРєСЃРµР»СЊ 1x1 РІ С†РµРЅС‚СЂРµ, РёР·-Р·Р° С‡РµРіРѕ CursorMoved РїРµСЂРµСЃС‚Р°С‘С‚ РїСЂРёС…РѕРґРёС‚СЊ.
+        // Р¦РµРЅС‚СЂРёСЂРѕРІР°РЅРёРµ РІС‹РїРѕР»РЅСЏРµС‚СЃСЏ РІСЂСѓС‡РЅСѓСЋ РЅР° РєР°Р¶РґРѕРµ СЃРѕР±С‹С‚РёРµ РјС‹С€Рё.
         if captured {
             self.recenter_cursor(window);
         }
@@ -435,58 +436,58 @@ impl Client {
         sent_tick_rate: &mut u32,
         to_server: &Sender<ClientMessage>,
     ) {
-        egui::Window::new("Lympha — Настройки")
+        egui::Window::new("Lympha вЂ” РќР°СЃС‚СЂРѕР№РєРё")
             .anchor(egui::Align2::LEFT_TOP, [16.0, 16.0])
             .default_width(320.0)
             .show(ctx, |ui| {
                 let play = !settings.captured;
                 let button = if play {
-                    egui::Button::new("▶  Играть (захват мыши)")
+                    egui::Button::new("в–¶  РРіСЂР°С‚СЊ (Р·Р°С…РІР°С‚ РјС‹С€Рё)")
                 } else {
-                    egui::Button::new("⏸  Освободить мышь (настройки)")
+                    egui::Button::new("вЏё  РћСЃРІРѕР±РѕРґРёС‚СЊ РјС‹С€СЊ (РЅР°СЃС‚СЂРѕР№РєРё)")
                 };
                 if ui.add_sized([ui.available_width(), 34.0], button).clicked() {
                     settings.captured = play;
                 }
                 ui.add_space(4.0);
 
-                egui::CollapsingHeader::new("Графика")
+                egui::CollapsingHeader::new("Р“СЂР°С„РёРєР°")
                     .default_open(true)
                     .show(ui, |ui| {
                         ui.add(
                             egui::Slider::new(&mut settings.render_distance, 2..=16)
-                                .text("Прорисовка, чанки"),
+                                .text("РџСЂРѕСЂРёСЃРѕРІРєР°, С‡Р°РЅРєРё"),
                         );
                         ui.add(
                             egui::Slider::new(&mut settings.fov, 30.0..=110.0)
-                                .text("Поле зрения, °"),
+                                .text("РџРѕР»Рµ Р·СЂРµРЅРёСЏ, В°"),
                         );
                         ui.checkbox(&mut settings.vsync, "VSync");
                     });
 
-                egui::CollapsingHeader::new("Управление")
+                egui::CollapsingHeader::new("РЈРїСЂР°РІР»РµРЅРёРµ")
                     .default_open(true)
                     .show(ui, |ui| {
                         ui.add(
                             egui::Slider::new(&mut settings.sensitivity, 0.2..=5.0)
-                                .text("Чувствительность мыши"),
+                                .text("Р§СѓРІСЃС‚РІРёС‚РµР»СЊРЅРѕСЃС‚СЊ РјС‹С€Рё"),
                         );
                         ui.add(
                             egui::Slider::new(&mut settings.walk_speed, 1.0..=20.0)
-                                .text("Скорость ходьбы, блоков/с"),
+                                .text("РЎРєРѕСЂРѕСЃС‚СЊ С…РѕРґСЊР±С‹, Р±Р»РѕРєРѕРІ/СЃ"),
                         );
                         ui.add(
                             egui::Slider::new(&mut settings.fly_speed, 4.0..=100.0)
-                                .text("Скорость полёта, блоков/с"),
+                                .text("РЎРєРѕСЂРѕСЃС‚СЊ РїРѕР»С‘С‚Р°, Р±Р»РѕРєРѕРІ/СЃ"),
                         );
                         ui.add(
                             egui::Slider::new(&mut settings.boost, 1.0..=10.0)
-                                .text("Ускорение (Ctrl)"),
+                                .text("РЈСЃРєРѕСЂРµРЅРёРµ (Ctrl)"),
                         );
-                        ui.checkbox(&mut settings.flying, "Режим полёта (без гравитации)");
+                        ui.checkbox(&mut settings.flying, "Р РµР¶РёРј РїРѕР»С‘С‚Р° (Р±РµР· РіСЂР°РІРёС‚Р°С†РёРё)");
                     });
 
-                egui::CollapsingHeader::new("Мир и сервер")
+                egui::CollapsingHeader::new("РњРёСЂ Рё СЃРµСЂРІРµСЂ")
                     .default_open(true)
                     .show(ui, |ui| {
                         egui::Grid::new("world_info")
@@ -495,13 +496,13 @@ impl Client {
                                 ui.label("Seed");
                                 ui.label(format!("{}", stats.seed));
                                 ui.end_row();
-                                ui.label("Высота мира");
-                                ui.label(format!("{} блоков", stats.world_height));
+                                ui.label("Р’С‹СЃРѕС‚Р° РјРёСЂР°");
+                                ui.label(format!("{} Р±Р»РѕРєРѕРІ", stats.world_height));
                                 ui.end_row();
                             });
                         let response = ui.add(
                             egui::Slider::new(&mut settings.tick_rate, 1..=120)
-                                .text("Тикрейт сервера"),
+                                .text("РўРёРєСЂРµР№С‚ СЃРµСЂРІРµСЂР°"),
                         );
                         let committed = response.drag_stopped()
                             || (response.changed() && !response.dragged());
@@ -513,7 +514,7 @@ impl Client {
                         }
                     });
 
-                egui::CollapsingHeader::new("Статистика").show(ui, |ui| {
+                egui::CollapsingHeader::new("РЎС‚Р°С‚РёСЃС‚РёРєР°").show(ui, |ui| {
                     egui::Grid::new("stats_grid")
                         .num_columns(2)
                         .show(ui, |ui| {
@@ -523,27 +524,27 @@ impl Client {
                             ui.monospace("TPS");
                             ui.monospace(format!("{:.1}", stats.tps));
                             ui.end_row();
-                            ui.monospace("Тик");
+                            ui.monospace("РўРёРє");
                             ui.monospace(format!("{}", stats.tick));
                             ui.end_row();
-                            ui.monospace("Колонок");
+                            ui.monospace("РљРѕР»РѕРЅРѕРє");
                             ui.monospace(format!(
-                                "{} (в пути {})",
+                                "{} (РІ РїСѓС‚Рё {})",
                                 stats.chunks, stats.pending
                             ));
                             ui.end_row();
-                            ui.monospace("Секций (мешей)");
-                            ui.monospace(format!("{} (видно {})", stats.sections, stats.drawn));
+                            ui.monospace("РЎРµРєС†РёР№ (РјРµС€РµР№)");
+                            ui.monospace(format!("{} (РІРёРґРЅРѕ {})", stats.sections, stats.drawn));
                             ui.end_row();
-                            ui.monospace("Позиция");
+                            ui.monospace("РџРѕР·РёС†РёСЏ");
                             ui.monospace(format!(
                                 "{:.0}, {:.0}, {:.0}",
                                 stats.position[0], stats.position[1], stats.position[2]
                             ));
                             ui.end_row();
-                            ui.monospace("Взгляд");
+                            ui.monospace("Р’Р·РіР»СЏРґ");
                             ui.monospace(format!(
-                                "yaw {:.1}°  pitch {:.1}°",
+                                "yaw {:.1}В°  pitch {:.1}В°",
                                 stats.yaw_degrees, stats.pitch_degrees
                             ));
                             ui.end_row();
@@ -551,7 +552,7 @@ impl Client {
                 });
 
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new("ESC — освободить мышь / выход").weak());
+                ui.label(egui::RichText::new("ESC вЂ” РѕСЃРІРѕР±РѕРґРёС‚СЊ РјС‹С€СЊ / РІС‹С…РѕРґ").weak());
             });
 
             egui::Area::new(egui::Id::new("hotbar"))
@@ -803,8 +804,8 @@ impl ApplicationHandler for Client {
                     );
                 });
                 if self.settings.captured {
-                    // Прозрачный bitmap-курсор: скрывает курсор, не активируя
-                    // флаг HIDDEN (который в winit 0.30 зажимает мышь в центр).
+                    // РџСЂРѕР·СЂР°С‡РЅС‹Р№ bitmap-РєСѓСЂСЃРѕСЂ: СЃРєСЂС‹РІР°РµС‚ РєСѓСЂСЃРѕСЂ, РЅРµ Р°РєС‚РёРІРёСЂСѓСЏ
+                    // С„Р»Р°Рі HIDDEN (РєРѕС‚РѕСЂС‹Р№ РІ winit 0.30 Р·Р°Р¶РёРјР°РµС‚ РјС‹С€СЊ РІ С†РµРЅС‚СЂ).
                     full_output.platform_output.cursor_image =
                         Some(self.transparent_cursor.clone());
                 }

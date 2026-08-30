@@ -27,11 +27,28 @@ pub enum ConfigError {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct ModsConfig {
+    pub dir: String,
+    pub memory_limit_mb: u64,
+}
+
+impl Default for ModsConfig {
+    fn default() -> Self {
+        Self {
+            dir: "game/mods".to_string(),
+            memory_limit_mb: 64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct EngineConfig {
     pub tick_rate: u32,
     pub render_distance: u32,
     pub window: WindowConfig,
     pub world: WorldConfig,
+    pub mods: ModsConfig,
 }
 
 impl Default for EngineConfig {
@@ -41,6 +58,7 @@ impl Default for EngineConfig {
             render_distance: 8,
             window: WindowConfig::default(),
             world: WorldConfig::default(),
+            mods: ModsConfig::default(),
         }
     }
 }

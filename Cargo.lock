@@ -1303,7 +1303,9 @@ dependencies = [
  "lympha-client",
  "lympha-core",
  "lympha-protocol",
+ "lympha-script",
  "lympha-server",
+ "lympha-world",
  "tracing",
 ]
 
@@ -1398,6 +1400,7 @@ dependencies = [
  "flate2",
  "lympha-core",
  "lympha-protocol",
+ "lympha-script",
  "lympha-world",
  "rayon",
  "tracing",

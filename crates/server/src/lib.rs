@@ -4,22 +4,28 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use lympha_core::config::EngineConfig;
 use lympha_protocol::{ClientMessage, ServerMessage};
-use lympha_world::block::BlockRegistry;
+use lympha_script::ScriptHost;
+use lympha_world::block::{BlockId, BlockRegistry};
 use lympha_world::chunk::{Chunk, World};
 use lympha_world::terrain::{TerrainBlocks, TerrainGenerator};
 use lympha_world::{BlockPos, ChunkPos, WorldHeight};
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 const SAVE_MAGIC: &[u8; 4] = b"LYCH";
 const SAVE_VERSION: u32 = 1;
 const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(30);
+const MODS_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+const SCRIPT_COMMAND_DEPTH: u32 = 4;
 
 pub struct Server {
     config: EngineConfig,
+    registry: Arc<BlockRegistry>,
+    host: ScriptHost,
     from_client: Receiver<ClientMessage>,
     to_client: Sender<ServerMessage>,
     world: World,
@@ -29,6 +35,7 @@ pub struct Server {
     requested: HashSet<ChunkPos>,
     dirty: HashSet<ChunkPos>,
     last_autosave: Instant,
+    last_mods_scan: Instant,
     tick: u64,
     running: bool,
 }
@@ -36,6 +43,8 @@ pub struct Server {
 impl Server {
     pub fn new(
         config: EngineConfig,
+        registry: Arc<BlockRegistry>,
+        host: ScriptHost,
         from_client: Receiver<ClientMessage>,
         to_client: Sender<ServerMessage>,
     ) -> Self {
@@ -43,13 +52,14 @@ impl Server {
             tracing::warn!(height = config.world.height, "invalid world height, using 256");
             WorldHeight::new(256).unwrap()
         });
-        let registry = BlockRegistry::builtin();
         let terrain_blocks =
-            TerrainBlocks::from_registry(&registry).expect("builtin registry is complete");
+            TerrainBlocks::from_registry(&registry).expect("registry is complete");
         let generator = TerrainGenerator::new(config.world.seed, height, terrain_blocks);
         let (generation_tx, generation_rx) = crossbeam_channel::unbounded();
         Self {
             config,
+            registry,
+            host,
             from_client,
             to_client,
             world: World::new(height),
@@ -59,6 +69,7 @@ impl Server {
             requested: HashSet::new(),
             dirty: HashSet::new(),
             last_autosave: Instant::now(),
+            last_mods_scan: Instant::now(),
             tick: 0,
             running: true,
         }
@@ -111,6 +122,12 @@ impl Server {
             self.collect_generated_columns();
             if !self.running {
                 break;
+            }
+            self.host.on_tick(self.tick);
+            self.drain_script_commands(SCRIPT_COMMAND_DEPTH);
+            if self.last_mods_scan.elapsed() >= MODS_SCAN_INTERVAL {
+                self.last_mods_scan = Instant::now();
+                self.poll_mods_reload();
             }
             if self.last_autosave.elapsed() >= AUTOSAVE_INTERVAL {
                 self.last_autosave = Instant::now();
@@ -203,6 +220,14 @@ impl Server {
     }
 
     fn apply_set_block(&mut self, pos: BlockPos, block: u16) {
+        self.apply_set_block_internal(pos, block, SCRIPT_COMMAND_DEPTH);
+    }
+
+    fn apply_set_block_internal(&mut self, pos: BlockPos, block: u16, depth: u32) {
+        if depth == 0 {
+            tracing::warn!(?pos, "script command depth limit reached, dropping");
+            return;
+        }
         if pos.y < 0 || pos.y >= self.world.height().blocks() as i32 {
             tracing::warn!(?pos, "rejected block update out of vertical range");
             return;
@@ -212,15 +237,49 @@ impl Server {
             tracing::warn!(?pos, "rejected block update in unloaded column");
             return;
         }
+        let old = self.world.get_block(pos);
+        if old == block {
+            return;
+        }
         self.world.set_block(pos, block);
         self.dirty.insert(chunk_pos);
-        tracing::info!(x = pos.x, y = pos.y, z = pos.z, block, "block updated");
+        let old_name = self.registry.name_of(BlockId(old)).to_string();
+        let new_name = self.registry.name_of(BlockId(block)).to_string();
+        tracing::info!(x = pos.x, y = pos.y, z = pos.z, block = %new_name, "block updated");
+        self.host.prefill_world(pos, &old_name);
+        self.host.on_block_changed(pos, &old_name, &new_name);
         if self
             .to_client
             .send(ServerMessage::BlockUpdate { pos, block })
             .is_err()
         {
             self.running = false;
+            return;
+        }
+        self.drain_script_commands(depth - 1);
+    }
+
+    fn drain_script_commands(&mut self, depth: u32) {
+        for command in self.host.take_commands() {
+            let Some(block) = self.registry.by_name(&command.block_name) else {
+                tracing::warn!(block = %command.block_name, "script tried to set unknown block");
+                continue;
+            };
+            self.apply_set_block_internal(command.pos, block.0, depth);
+        }
+    }
+
+    fn poll_mods_reload(&mut self) {
+        if !self.host.reload_if_changed() {
+            return;
+        }
+        for def in self.host.block_definitions() {
+            if self.registry.by_name(&def.name).is_none() {
+                tracing::warn!(
+                    block = %def.name,
+                    "mod registered a new block; restart required for it to appear"
+                );
+            }
         }
     }
 
@@ -348,7 +407,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let (to_server, from_client) = bounded::<ClientMessage>(32);
         let (to_client, from_server) = bounded::<Msg>(64);
-        let mut server = Server::new(test_config(dir.to_str().unwrap()), from_client, to_client);
+        let registry = Arc::new(BlockRegistry::builtin());
+        let mut server = Server::new(
+            test_config(dir.to_str().unwrap()),
+            registry,
+            ScriptHost::empty(),
+            from_client,
+            to_client,
+        );
         let handle = thread::spawn(move || server.run());
 
         to_server
@@ -394,8 +460,14 @@ mod tests {
 
         let (to_server2, from_client2) = bounded::<ClientMessage>(32);
         let (to_client2, from_server2) = bounded::<Msg>(64);
-        let mut server2 =
-            Server::new(test_config(dir.to_str().unwrap()), from_client2, to_client2);
+        let registry = Arc::new(BlockRegistry::builtin());
+        let mut server2 = Server::new(
+            test_config(dir.to_str().unwrap()),
+            registry,
+            ScriptHost::empty(),
+            from_client2,
+            to_client2,
+        );
         let handle2 = thread::spawn(move || server2.run());
         to_server2
             .send(ClientMessage::RequestChunk { pos: ChunkPos::new(0, 0) })

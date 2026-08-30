@@ -10,5 +10,7 @@ crossbeam-channel.workspace = true
 lympha-client.workspace = true
 lympha-core.workspace = true
 lympha-protocol.workspace = true
+lympha-script.workspace = true
 lympha-server.workspace = true
+lympha-world.workspace = true
 tracing.workspace = true
