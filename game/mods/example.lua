@@ -10,6 +10,7 @@ lympha.register_block {
     tile = "sand",
     solid = true,
     opaque = true,
+    emissive = 1.0,
     on_place = function(pos)
         lympha.log("glow_brick placed at " .. pos.x .. ", " .. pos.y .. ", " .. pos.z)
     end,

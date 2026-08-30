@@ -7,6 +7,7 @@ section_graphics = "Графика"
 render_distance = "Прорисовка, чанки"
 fov = "Поле зрения, °"
 vsync = "VSync"
+shadows = "Тени"
 
 section_controls = "Управление"
 sensitivity = "Чувствительность мыши"

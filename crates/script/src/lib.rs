@@ -1,4 +1,4 @@
-﻿use lympha_world::block::{tile_by_name, BlockDef, TileId, FACE_COUNT};
+use lympha_world::block::{tile_by_name, BlockDef, TileId, FACE_COUNT};
 use lympha_world::BlockPos;
 use mlua::{HookTriggers, Lua, LuaOptions, StdLib};
 use std::path::{Path, PathBuf};
@@ -29,11 +29,13 @@ pub struct LuaBlockDef {
     pub textures: [TileId; FACE_COUNT],
     pub solid: bool,
     pub opaque: bool,
+    pub emissive: f32,
 }
 
 impl LuaBlockDef {
     pub fn into_block_def(self) -> BlockDef {
         BlockDef::new(0, self.name, self.opaque, self.solid, self.textures)
+            .with_emissive(self.emissive)
     }
 }
 
@@ -295,12 +297,18 @@ impl ScriptHost {
                         });
                         let solid: bool = def.get("solid").unwrap_or(true);
                         let opaque: bool = def.get("opaque").unwrap_or(true);
-                        shared_defs.lock().expect("block defs").push(LuaBlockDef {
-                            name: name.clone(),
-                            textures: [tile; FACE_COUNT],
-                            solid,
-                            opaque,
-                        });
+                        let emissive: f32 =
+                            def.get::<f32>("emissive").unwrap_or(0.0).clamp(0.0, 1.0);
+                        shared_defs
+                            .lock()
+                            .expect("block defs")
+                            .push(LuaBlockDef {
+                                name: name.clone(),
+                                textures: [tile; FACE_COUNT],
+                                solid,
+                                opaque,
+                                emissive,
+                            });
                         let callbacks = lua.create_table()?;
                         for callback in ["on_break", "on_place"] {
                             if let Ok(function) = def.get::<mlua::Function>(callback) {

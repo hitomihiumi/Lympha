@@ -7,6 +7,7 @@ section_graphics = "Graphics"
 render_distance = "Render distance, chunks"
 fov = "Field of view, °"
 vsync = "VSync"
+shadows = "Shadows"
 
 section_controls = "Controls"
 sensitivity = "Mouse sensitivity"

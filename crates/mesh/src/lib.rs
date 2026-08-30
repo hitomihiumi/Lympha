@@ -16,7 +16,9 @@ pub fn padded_index(x: i32, y: i32, z: i32) -> usize {
 pub struct BlockVertex {
     pub position: [f32; 3],
     pub uv: [f32; 2],
-    pub light: f32,
+    pub ao: f32,
+    pub shade: f32,
+    pub emissive: f32,
 }
 
 #[derive(Default)]
@@ -30,11 +32,14 @@ impl MeshData {
         self.indices.is_empty()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_quad(
         &mut self,
         corners: [[f32; 3]; 4],
         uvs: [[f32; 2]; 4],
-        lights: [f32; 4],
+        ao: [f32; 4],
+        shade: f32,
+        emissive: f32,
         flip: bool,
     ) {
         let base = self.vertices.len() as u32;
@@ -42,7 +47,9 @@ impl MeshData {
             self.vertices.push(BlockVertex {
                 position: corners[corner],
                 uv: uvs[corner],
-                light: lights[corner],
+                ao: ao[corner],
+                shade,
+                emissive,
             });
         }
         if flip {
@@ -165,9 +172,9 @@ pub fn mesh_section(
                                 if culled {
                                     continue;
                                 }
-                                emit_element_face(
-                                    &mut mesh, origin,
-                                    x, y, z, element, face, tile,
+                            emit_element_face(
+                                &mut mesh, origin,
+                                x, y, z, block, element, face, tile,
                                     flush && full_span, blocks, registry,
                                     def.render_layer == RenderLayer::Transparent,
                                 );
@@ -175,7 +182,7 @@ pub fn mesh_section(
                         }
                     }
                     BlockModel::Cross(tile) => {
-                        emit_cross(&mut mesh, origin, x, y, z, *tile);
+                        emit_cross(&mut mesh, origin, x, y, z, *tile, registry.def(block).emissive);
                     }
                 }
             }
@@ -216,7 +223,7 @@ fn emit_cube_face(
     let tile = registry.texture(block, face);
     emit_face_generic(
         mesh, origin, blocks, registry,
-        x, y, z, face, tile, transparent,
+        x, y, z, block, face, tile, transparent,
         true,
         |corner, axis| CORNERS[face as usize][corner][axis],
     );
@@ -229,6 +236,7 @@ fn emit_element_face(
     x: i32,
     y: i32,
     z: i32,
+    block: BlockId,
     element: &BlockBox,
     face: Face,
     tile: lympha_world::block::TileId,
@@ -239,7 +247,7 @@ fn emit_element_face(
 ) {
     emit_face_generic(
         mesh, origin, blocks, registry,
-        x, y, z, face, tile, transparent,
+        x, y, z, block, face, tile, transparent,
         ao_enabled,
         |corner, axis| {
             let offset = if CORNERS[face as usize][corner][axis] > 0.5 {
@@ -261,6 +269,7 @@ fn emit_face_generic(
     x: i32,
     y: i32,
     z: i32,
+    block: BlockId,
     face: Face,
     tile: lympha_world::block::TileId,
     transparent: bool,
@@ -276,7 +285,7 @@ fn emit_face_generic(
     let base_y = y + normal[1];
     let base_z = z + normal[2];
     let mut ao = [3u8; 4];
-    let mut lights = [1.0f32; 4];
+    let mut ao_factors = [1.0f32; 4];
     if ao_enabled {
         for corner in 0..4usize {
             let corner_offset_i = CORNERS[face as usize][corner];
@@ -300,13 +309,11 @@ fn emit_face_generic(
             } else {
                 3 - (side1 as u8 + side2 as u8 + corner_solid as u8)
             };
-            lights[corner] = FACE_SHADE[face as usize] * AO_LEVELS[ao[corner] as usize];
-        }
-    } else {
-        for light in &mut lights {
-            *light = FACE_SHADE[face as usize];
+            ao_factors[corner] = AO_LEVELS[ao[corner] as usize];
         }
     }
+    let shade = FACE_SHADE[face as usize];
+    let emissive = registry.def(block).emissive;
     let bucket = if transparent {
         &mut mesh.transparent
     } else {
@@ -324,11 +331,19 @@ fn emit_face_generic(
         uvs[corner] = [(tile_u + uv[0]) * inv_tiles, (tile_v + uv[1]) * inv_tiles];
     }
     let flip = ao[0] + ao[2] > ao[1] + ao[3];
-    bucket.push_quad(corners, uvs, lights, flip);
+    bucket.push_quad(corners, uvs, ao_factors, shade, emissive, flip);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_cross(mesh: &mut SectionMesh, origin: BlockPos, x: i32, y: i32, z: i32, tile: u8) {
+fn emit_cross(
+    mesh: &mut SectionMesh,
+    origin: BlockPos,
+    x: i32,
+    y: i32,
+    z: i32,
+    tile: u8,
+    emissive: f32,
+) {
     let tile_u = (tile % ATLAS_TILES as u8) as f32;
     let tile_v = (tile / ATLAS_TILES as u8) as f32;
     let inv = 1.0 / ATLAS_TILES as f32;
@@ -362,10 +377,10 @@ fn emit_cross(mesh: &mut SectionMesh, origin: BlockPos, x: i32, y: i32, z: i32, 
             [tile_u * inv, tile_v * inv],
         ];
         let lights = [light; 4];
-        mesh.opaque.push_quad(front, uvs, lights, false);
+        mesh.opaque.push_quad(front, uvs, lights, 0.95, emissive, false);
         let back = [front[1], front[0], front[3], front[2]];
         let uvs_back = [uvs[1], uvs[0], uvs[3], uvs[2]];
-        mesh.opaque.push_quad(back, uvs_back, lights, false);
+        mesh.opaque.push_quad(back, uvs_back, lights, 0.95, emissive, false);
     }
 }
 

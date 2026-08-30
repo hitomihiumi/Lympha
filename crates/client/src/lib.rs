@@ -50,6 +50,7 @@ struct Settings {
     render_distance: i32,
     fov: f32,
     vsync: bool,
+    shadows: bool,
     sensitivity: f32,
     walk_speed: f32,
     fly_speed: f32,
@@ -159,6 +160,7 @@ impl Client {
             render_distance: config.render_distance.clamp(2, 16) as i32,
             fov: 70.0,
             vsync: config.window.vsync,
+            shadows: true,
             sensitivity: 1.0,
             walk_speed: 4.3,
             fly_speed: 24.0,
@@ -371,6 +373,10 @@ impl Client {
     }
 
     fn stream_chunks(&mut self) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_shadow_extent(self.settings.render_distance as f32 * 16.0 + 96.0);
+            renderer.set_shadows(self.settings.shadows);
+        }
         self.render_world.request_missing_chunks(
             &self.camera,
             self.settings.render_distance,
@@ -505,6 +511,7 @@ impl Client {
                                 .text(loc.t("ui.fov")),
                         );
                         ui.checkbox(&mut settings.vsync, loc.t("ui.vsync"));
+                        ui.checkbox(&mut settings.shadows, loc.t("ui.shadows"));
                     });
 
                 egui::CollapsingHeader::new(loc.t("ui.section_controls"))

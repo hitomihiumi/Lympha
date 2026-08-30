@@ -125,6 +125,7 @@ pub struct BlockDef {
     pub textures: [TileId; FACE_COUNT],
     pub model: BlockModel,
     pub render_layer: RenderLayer,
+    pub emissive: f32,
 }
 
 impl BlockDef {
@@ -143,6 +144,7 @@ impl BlockDef {
             textures,
             model: BlockModel::Cube,
             render_layer: RenderLayer::Opaque,
+            emissive: 0.0,
         }
     }
 
@@ -153,6 +155,11 @@ impl BlockDef {
 
     pub fn with_render_layer(mut self, layer: RenderLayer) -> Self {
         self.render_layer = layer;
+        self
+    }
+
+    pub fn with_emissive(mut self, emissive: f32) -> Self {
+        self.emissive = emissive.clamp(0.0, 1.0);
         self
     }
 

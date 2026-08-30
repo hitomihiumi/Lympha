@@ -36,31 +36,58 @@ const TERRAIN_SHADER: &str = r#"
 struct Uniforms {
     view_proj: mat4x4<f32>,
     camera: vec4<f32>,
+    light_view_proj: mat4x4<f32>,
+    params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var atlas: texture_2d<f32>;
 @group(0) @binding(2) var atlas_sampler: sampler;
+@group(0) @binding(3) var shadow_tex: texture_depth_2d;
+@group(0) @binding(4) var shadow_cmp: sampler_comparison;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    @location(1) light: f32,
-    @location(2) world_position: vec3<f32>,
+    @location(1) ao: f32,
+    @location(2) shade: f32,
+    @location(3) emissive: f32,
+    @location(4) world_position: vec3<f32>,
+    @location(5) shadow_position: vec4<f32>,
 };
 
 @vertex
 fn vs_main(
     @location(0) position: vec3<f32>,
     @location(1) uv: vec2<f32>,
-    @location(2) light: f32,
+    @location(2) ao: f32,
+    @location(3) shade: f32,
+    @location(4) emissive: f32,
 ) -> VertexOutput {
     var out: VertexOutput;
     out.position = uniforms.view_proj * vec4<f32>(position, 1.0);
     out.uv = uv;
-    out.light = light;
+    out.ao = ao;
+    out.shade = shade;
+    out.emissive = emissive;
     out.world_position = position;
+    out.shadow_position = uniforms.light_view_proj * vec4<f32>(position, 1.0);
     return out;
+}
+
+fn sample_shadow(shadow_position: vec4<f32>) -> f32 {
+    let sp = shadow_position.xyz / shadow_position.w;
+    if (sp.x < 0.0 || sp.x > 1.0 || sp.y < 0.0 || sp.y > 1.0 || sp.z > 1.0) {
+        return 1.0;
+    }
+    let texel = 1.0 / 2048.0;
+    let ref_depth = sp.z - 0.0022;
+    var sum = 0.0;
+    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, sp.xy, ref_depth);
+    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, sp.xy + vec2<f32>(texel, 0.0), ref_depth);
+    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, sp.xy + vec2<f32>(0.0, texel), ref_depth);
+    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, sp.xy + vec2<f32>(texel, texel), ref_depth);
+    return sum / 4.0;
 }
 
 @fragment
@@ -69,10 +96,14 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     if (color.a < 0.05) {
         discard;
     }
+    let shadow = sample_shadow(input.shadow_position) * uniforms.params.x;
+    let sun = mix(0.42, input.shade, max(shadow, 0.0));
+    let light = input.ao * sun;
+    let lit = mix(light, 1.2, clamp(input.emissive, 0.0, 1.0));
     let distance = distance(input.world_position, uniforms.camera.xyz);
     let fog_start = uniforms.camera.w * 0.82;
     let fog = smoothstep(fog_start, uniforms.camera.w * 0.98, distance);
-    let shaded = color.rgb * input.light;
+    let shaded = color.rgb * lit;
     let sky = vec3<f32>(0.55, 0.75, 0.98);
     return vec4<f32>(mix(shaded, sky, fog), 1.0);
 }
@@ -82,32 +113,59 @@ const WATER_SHADER: &str = r#"
 struct Uniforms {
     view_proj: mat4x4<f32>,
     camera: vec4<f32>,
+    light_view_proj: mat4x4<f32>,
+    params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var atlas: texture_2d<f32>;
 @group(0) @binding(2) var atlas_sampler: sampler;
+@group(0) @binding(3) var shadow_tex: texture_depth_2d;
+@group(0) @binding(4) var shadow_cmp: sampler_comparison;
 @group(1) @binding(0) var<uniform> time: vec4<f32>;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    @location(1) light: f32,
-    @location(2) world_position: vec3<f32>,
+    @location(1) ao: f32,
+    @location(2) shade: f32,
+    @location(3) emissive: f32,
+    @location(4) world_position: vec3<f32>,
+    @location(5) shadow_position: vec4<f32>,
 };
 
 @vertex
 fn vs_main(
     @location(0) position: vec3<f32>,
     @location(1) uv: vec2<f32>,
-    @location(2) light: f32,
+    @location(2) ao: f32,
+    @location(3) shade: f32,
+    @location(4) emissive: f32,
 ) -> VertexOutput {
     var out: VertexOutput;
     out.position = uniforms.view_proj * vec4<f32>(position, 1.0);
     out.uv = uv;
-    out.light = light;
+    out.ao = ao;
+    out.shade = shade;
+    out.emissive = emissive;
     out.world_position = position;
+    out.shadow_position = uniforms.light_view_proj * vec4<f32>(position, 1.0);
     return out;
+}
+
+fn sample_shadow(shadow_position: vec4<f32>) -> f32 {
+    let sp = shadow_position.xyz / shadow_position.w;
+    if (sp.x < 0.0 || sp.x > 1.0 || sp.y < 0.0 || sp.y > 1.0 || sp.z > 1.0) {
+        return 1.0;
+    }
+    let texel = 1.0 / 2048.0;
+    let ref_depth = sp.z - 0.0022;
+    var sum = 0.0;
+    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, sp.xy, ref_depth);
+    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, sp.xy + vec2<f32>(texel, 0.0), ref_depth);
+    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, sp.xy + vec2<f32>(0.0, texel), ref_depth);
+    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, sp.xy + vec2<f32>(texel, texel), ref_depth);
+    return sum / 4.0;
 }
 
 @fragment
@@ -116,7 +174,9 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let distance = distance(input.world_position, uniforms.camera.xyz);
     let fog_start = uniforms.camera.w * 0.82;
     let fog = smoothstep(fog_start, uniforms.camera.w * 0.98, distance);
-    var shaded = color.rgb * input.light;
+    let shadow = sample_shadow(input.shadow_position) * uniforms.params.x;
+    let sun = mix(0.45, input.shade, max(shadow, 0.0));
+    var shaded = color.rgb * (input.ao * sun);
     let shimmer = 0.88
         + 0.12 * sin(time.x * 1.6 + input.world_position.x * 1.7 + input.world_position.z * 2.3);
     shaded = shaded * shimmer;
@@ -168,7 +228,12 @@ const CUBE_EDGE_VERTICES: [[f32; 3]; 24] = [
 struct FrameUniforms {
     view_proj: [[f32; 4]; 4],
     camera: [f32; 4],
+    light_view_proj: [[f32; 4]; 4],
+    params: [f32; 4],
 }
+
+const SHADOW_MAP_SIZE: u32 = 2048;
+const SUN_DIR: glam::Vec3 = glam::Vec3::new(-0.55, -1.0, -0.45);
 
 struct MeshBuffers {
     vertices: wgpu::Buffer,
@@ -212,6 +277,12 @@ pub struct Renderer {
     water_pipeline: wgpu::RenderPipeline,
     water_time_buffer: wgpu::Buffer,
     water_time_bg: wgpu::BindGroup,
+    shadow_view: wgpu::TextureView,
+    shadow_uniform: wgpu::Buffer,
+    shadow_bg: wgpu::BindGroup,
+    shadow_pipeline: wgpu::RenderPipeline,
+    shadows_enabled: bool,
+    shadow_extent: f32,
     started: Instant,
     highlight_pipeline: wgpu::RenderPipeline,
     highlight_camera_bg: wgpu::BindGroup,
@@ -349,7 +420,72 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
             ],
+        });
+        let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lympha-shadow-map"),
+            size: wgpu::Extent3d {
+                width: SHADOW_MAP_SIZE,
+                height: SHADOW_MAP_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth24Plus,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("lympha-shadow-sampler"),
+            compare: Some(wgpu::CompareFunction::Less),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let shadow_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lympha-shadow-uniform"),
+            size: 64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lympha-shadow-uniform-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: std::num::NonZeroU64::new(64),
+                },
+                count: None,
+            }],
+        });
+        let shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lympha-shadow-uniform-bg"),
+            layout: &shadow_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: shadow_uniform.as_entire_binding(),
+            }],
         });
         let terrain_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("lympha-terrain-bg"),
@@ -366,6 +502,14 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&atlas_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
                 },
             ],
         });
@@ -399,6 +543,16 @@ impl Renderer {
                         wgpu::VertexAttribute {
                             offset: 20,
                             shader_location: 2,
+                            format: wgpu::VertexFormat::Float32,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 24,
+                            shader_location: 3,
+                            format: wgpu::VertexFormat::Float32,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 28,
+                            shader_location: 4,
                             format: wgpu::VertexFormat::Float32,
                         },
                     ],
@@ -532,6 +686,59 @@ impl Renderer {
             cache: None,
         });
 
+        let shadow_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lympha-shadow"),
+            source: wgpu::ShaderSource::Wgsl(
+                r#"
+                @group(0) @binding(0) var<uniform> light_view_proj: mat4x4<f32>;
+                @vertex
+                fn vs_main(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
+                    return light_view_proj * vec4<f32>(position, 1.0);
+                }
+                "#
+                .into(),
+            ),
+        });
+        let shadow_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("lympha-shadow-pl"),
+                bind_group_layouts: &[Some(&shadow_bgl)],
+                immediate_size: 0,
+            });
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("lympha-shadow-pipeline"),
+            layout: Some(&shadow_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shadow_module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<BlockVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[wgpu::VertexAttribute {
+                        offset: 0,
+                        shader_location: 0,
+                        format: wgpu::VertexFormat::Float32x3,
+                    }],
+                })],
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState {
+                cull_mode: Some(wgpu::Face::Front),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth24Plus,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let depth_view = create_depth_view(&device, config.width, config.height);
         let water_time_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lympha-water-time"),
@@ -595,6 +802,16 @@ impl Renderer {
                             shader_location: 2,
                             format: wgpu::VertexFormat::Float32,
                         },
+                        wgpu::VertexAttribute {
+                            offset: 24,
+                            shader_location: 3,
+                            format: wgpu::VertexFormat::Float32,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 28,
+                            shader_location: 4,
+                            format: wgpu::VertexFormat::Float32,
+                        },
                     ],
                 })],
             },
@@ -646,6 +863,12 @@ impl Renderer {
             water_pipeline,
             water_time_buffer,
             water_time_bg,
+            shadow_view,
+            shadow_uniform,
+            shadow_bg,
+            shadow_pipeline,
+            shadows_enabled: true,
+            shadow_extent: 300.0,
             started: Instant::now(),
             highlight_pipeline,
             highlight_camera_bg,
@@ -668,8 +891,18 @@ impl Renderer {
         self.depth_view = create_depth_view(&self.device, width, height);
     }
 
-    pub fn set_vsync(&mut self, vsync: bool) {
-        let mode = if vsync {
+    pub fn set_shadows(&mut self, enabled: bool) {
+        if self.shadows_enabled != enabled {
+            tracing::info!(enabled, "shadows toggled");
+        }
+        self.shadows_enabled = enabled;
+    }
+
+    pub fn set_shadow_extent(&mut self, extent: f32) {
+        self.shadow_extent = extent.max(64.0);
+    }
+
+    pub fn set_vsync(&mut self, vsync: bool) {        let mode = if vsync {
             wgpu::PresentMode::AutoVsync
         } else {
             wgpu::PresentMode::AutoNoVsync
@@ -771,6 +1004,22 @@ impl Renderer {
         };
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
         let view_proj = camera.view_proj(aspect);
+
+        let snap = 4.0;
+        let target = Vec3::new(
+            (camera.position.x / snap).floor() * snap,
+            (camera.position.y / snap).floor() * snap,
+            (camera.position.z / snap).floor() * snap,
+        );
+        let sun_dir = SUN_DIR.normalize();
+        let light_eye = target - sun_dir * 260.0;
+        let light_view = glam::camera::rh::view::look_to_mat4(light_eye, sun_dir, glam::Vec3::Y);
+        let extent = self.shadow_extent.max(64.0);
+        let light_proj = glam::camera::rh::proj::directx::orthographic(
+            -extent, extent, -extent, extent, 1.0, 640.0,
+        );
+        let light_view_proj = light_proj * light_view;
+
         let uniforms = FrameUniforms {
             view_proj: view_proj.to_cols_array_2d(),
             camera: [
@@ -779,10 +1028,15 @@ impl Renderer {
                 camera.position.z,
                 camera.zfar,
             ],
+            light_view_proj: light_view_proj.to_cols_array_2d(),
+            params: [if self.shadows_enabled { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
         };
         self.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        self.queue
+            .write_buffer(&self.shadow_uniform, 0, bytemuck::bytes_of(&light_view_proj.to_cols_array_2d()));
         let frustum = Frustum::from_view_proj(&view_proj);
+        let light_frustum = Frustum::from_view_proj(&light_view_proj);
         if let Some(origin) = highlight {
             self.queue.write_buffer(
                 &self.highlight_offset_buffer,
@@ -801,6 +1055,47 @@ impl Renderer {
             });
         let mut drawn = 0usize;
         let mut transparent_visible: Vec<(f32, &SectionBuffers)> = Vec::new();
+        {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("lympha-shadow-pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            let mut pass = pass.forget_lifetime();
+            pass.set_pipeline(&self.shadow_pipeline);
+            pass.set_bind_group(0, &self.shadow_bg, &[]);
+            for (pos, buffers) in self.store.sections.iter() {
+                let Some(opaque) = &buffers.opaque else {
+                    continue;
+                };
+                if opaque.index_count == 0 {
+                    continue;
+                }
+                let block_origin = pos.block_origin();
+                let min = Vec3::new(
+                    block_origin.x as f32,
+                    block_origin.y as f32,
+                    block_origin.z as f32,
+                );
+                let max = min + Vec3::splat(SECTION_SIZE as f32);
+                if !light_frustum.contains_aabb(min, max) {
+                    continue;
+                }
+                pass.set_vertex_buffer(0, opaque.vertices.slice(..));
+                pass.set_index_buffer(opaque.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..opaque.index_count, 0, 0..1);
+            }
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("lympha-terrain-pass"),
