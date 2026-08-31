@@ -1,4 +1,5 @@
-use crate::{BlockPos, ChunkPos, WorldHeight, SECTION_SIZE, SECTION_VOLUME};
+use crate::block::BlockId;
+use crate::{BlockPos, ChunkPos, SECTION_SIZE, SECTION_VOLUME, WorldHeight};
 use std::collections::HashMap;
 
 #[derive(Clone)]
@@ -48,6 +49,23 @@ pub struct Chunk {
 }
 
 impl Chunk {
+    /// Top-most opaque block Y in column (lx, lz), or -1 when the column is empty.
+    pub fn top_opaque_y(&self, lx: usize, lz: usize, is_opaque: impl Fn(BlockId) -> bool) -> i32 {
+        for sy in (0..self.sections.len()).rev() {
+            let section = &self.sections[sy];
+            if section.is_empty() {
+                continue;
+            }
+            for ly in (0..SECTION_SIZE as usize).rev() {
+                let block = section.blocks[(ly << 8) | (lz << 4) | lx];
+                if block != 0 && is_opaque(BlockId(block)) {
+                    return (sy * SECTION_SIZE as usize + ly) as i32;
+                }
+            }
+        }
+        -1
+    }
+
     pub fn filled_air(section_count: usize) -> Self {
         Self {
             sections: (0..section_count).map(|_| Section::filled_air()).collect(),
@@ -55,7 +73,7 @@ impl Chunk {
     }
 
     pub fn get_block(&self, pos: BlockPos) -> u16 {
-        if pos.y < 0 || pos.y as usize >= self.sections.len() * SECTION_VOLUME {
+        if pos.y < 0 || pos.y as usize >= self.sections.len() * SECTION_SIZE as usize {
             return 0;
         }
         let local_x = pos.x.rem_euclid(SECTION_SIZE) as usize;
@@ -65,7 +83,7 @@ impl Chunk {
     }
 
     pub fn set_block(&mut self, pos: BlockPos, block: u16) {
-        if pos.y < 0 || pos.y as usize >= self.sections.len() * SECTION_VOLUME {
+        if pos.y < 0 || pos.y as usize >= self.sections.len() * SECTION_SIZE as usize {
             return;
         }
         let local_x = pos.x.rem_euclid(SECTION_SIZE) as usize;
@@ -195,6 +213,25 @@ mod tests {
         assert_eq!(restored.get_block(BlockPos::new(0, 63, 0)), 1);
         assert_eq!(restored.get_block(BlockPos::new(1, 1, 1)), 0);
         assert!(!restored.sections[2].is_empty());
+    }
+
+    #[test]
+    fn top_opaque_y_finds_the_highest_block_across_sections() {
+        let mut chunk = Chunk::filled_air(4);
+        assert_eq!(chunk.top_opaque_y(3, 5, |_| true), -1);
+        chunk.set_block(BlockPos::new(3, 10, 5), 1);
+        chunk.set_block(BlockPos::new(3, 47, 5), 1);
+        assert_eq!(chunk.top_opaque_y(3, 5, |_| true), 47);
+        // Transparent blocks do not cast a skylight shadow.
+        assert_eq!(chunk.top_opaque_y(3, 5, |id| id.0 != 1), -1);
+        assert_eq!(chunk.top_opaque_y(0, 0, |_| true), -1);
+    }
+
+    #[test]
+    fn reads_at_the_world_ceiling_are_clamped_not_panics() {
+        let chunk = Chunk::filled_air(4);
+        assert_eq!(chunk.get_block(BlockPos::new(0, 64, 0)), 0);
+        assert_eq!(chunk.get_block(BlockPos::new(0, 4095, 0)), 0);
     }
 
     #[test]

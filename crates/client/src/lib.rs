@@ -32,7 +32,7 @@ const JUMP_SPEED: f32 = 8.4;
 const TERMINAL_VELOCITY: f32 = 60.0;
 const EYE_HEIGHT: f32 = 1.62;
 const REACH: f32 = 5.0;
-const HOTBAR: [&str; 8] = [
+const HOTBAR: [&str; 9] = [
     "stone",
     "dirt",
     "grass",
@@ -41,6 +41,7 @@ const HOTBAR: [&str; 8] = [
     "slab_stone",
     "fence_wood",
     "tall_grass",
+    "glowstone",
 ];
 const PLAYER_SPAWN: Vec3 = Vec3::new(8.5, 200.0, 8.5);
 
@@ -756,6 +757,7 @@ impl ApplicationHandler for Client {
                             PhysicalKey::Code(KeyCode::Digit6) => Some(5),
                             PhysicalKey::Code(KeyCode::Digit7) => Some(6),
                             PhysicalKey::Code(KeyCode::Digit8) => Some(7),
+                            PhysicalKey::Code(KeyCode::Digit9) => Some(8),
                             _ => None,
                         };
                         if let Some(slot) = hotbar_slot {

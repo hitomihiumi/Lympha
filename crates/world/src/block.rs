@@ -58,6 +58,7 @@ pub const TILE_TALL_GRASS: TileId = 9;
 pub const TILE_LOG: TileId = 10;
 pub const TILE_LOG_TOP: TileId = 11;
 pub const TILE_LEAVES: TileId = 12;
+pub const TILE_GLOWSTONE: TileId = 13;
 
 pub fn tile_by_name(name: &str) -> Option<TileId> {
     match name {
@@ -74,6 +75,7 @@ pub fn tile_by_name(name: &str) -> Option<TileId> {
         "log" => Some(TILE_LOG),
         "log_top" => Some(TILE_LOG_TOP),
         "leaves" => Some(TILE_LEAVES),
+        "glowstone" => Some(TILE_GLOWSTONE),
         _ => None,
     }
 }
@@ -249,6 +251,8 @@ impl BlockRegistry {
                 emissive: 0.0,
             },
             BlockDef::new(12, "leaves", false, true, [TILE_LEAVES; FACE_COUNT]),
+            BlockDef::new(13, "glowstone", true, true, [TILE_GLOWSTONE; FACE_COUNT])
+                .with_emissive(1.0),
         ];
         let mut by_name = std::collections::HashMap::new();
         for def in &defs {
@@ -328,7 +332,7 @@ mod tests {
                 [TILE_STONE; FACE_COUNT],
             ))
             .expect("new block");
-        assert_eq!(id, BlockId(13));
+        assert_eq!(id, BlockId(14));
         assert_eq!(registry.by_name("glow_brick"), Some(id));
         assert_eq!(registry.name_of(id), "glow_brick");
         let dup = registry.register(BlockDef::new(0, "glow_brick", true, true, [0; FACE_COUNT]));

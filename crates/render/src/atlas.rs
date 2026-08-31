@@ -16,6 +16,7 @@ pub const TILE_TALL_GRASS: u32 = 9;
 pub const TILE_LOG: u32 = 10;
 pub const TILE_LOG_TOP: u32 = 11;
 pub const TILE_LEAVES: u32 = 12;
+pub const TILE_GLOWSTONE: u32 = 13;
 
 fn speckle_hash(x: u32, y: u32, tile: u32) -> u32 {
     let mut h = x.wrapping_mul(374761393) ^ y.wrapping_mul(668265263) ^ tile.wrapping_mul(974634211);
@@ -121,7 +122,15 @@ pub fn placeholder_atlas() -> Vec<u8> {
             )
         }
     });
-    for tile in 13..(ATLAS_TILES * ATLAS_TILES) {
+    put_tile(&mut atlas, TILE_GLOWSTONE, [214, 186, 108], 22, |x, y, color| {
+        let cell = speckle_hash(x / 4, y / 4, TILE_GLOWSTONE) % 5;
+        if cell < 2 {
+            *color = [255, 238, 176];
+        } else if (x + y) % 7 == 0 {
+            *color = [176, 140, 74];
+        }
+    });
+    for tile in 14..(ATLAS_TILES * ATLAS_TILES) {
         put_tile(&mut atlas, tile, [255, 0, 255], 0, |x, y, color| {
             if (x / 4 + y / 4) % 2 == 0 {
                 *color = [0, 0, 0];

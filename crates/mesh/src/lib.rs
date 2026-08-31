@@ -1,14 +1,62 @@
-use lympha_world::block::{BlockBox, BlockId, BlockModel, BlockRegistry, Face, RenderLayer, FACE_COUNT};
+use lympha_world::block::{
+    BlockBox, BlockId, BlockModel, BlockRegistry, FACE_COUNT, Face, RenderLayer,
+};
 use lympha_world::{BlockPos, SECTION_SIZE};
 
 pub const ATLAS_TILES: u32 = 4;
 pub const PADDED_SIZE: usize = 18 * 18 * 18;
+pub const PADDED_AREA: usize = 18 * 18;
+
+pub const MAX_LIGHT: i32 = 15;
+pub const SKY_FALLOFF: i32 = 2;
+
+pub const BLOCK_LIGHT_RADIUS: i32 = MAX_LIGHT;
+pub const BLOCK_LIGHT_SIZE: usize = 16 + 2 * BLOCK_LIGHT_RADIUS as usize;
+pub const BLOCK_LIGHT_VOLUME: usize = BLOCK_LIGHT_SIZE * BLOCK_LIGHT_SIZE * BLOCK_LIGHT_SIZE;
 
 pub type PaddedBlocks = Box<[u16; PADDED_SIZE]>;
+pub type BlockLightField = Box<[u8; BLOCK_LIGHT_VOLUME]>;
 
 #[inline]
 pub fn padded_index(x: i32, y: i32, z: i32) -> usize {
     ((y + 1) as usize) * 324 + ((z + 1) as usize) * 18 + (x + 1) as usize
+}
+
+#[inline]
+pub fn column_index(x: i32, z: i32) -> usize {
+    ((z + 1) as usize) * 18 + (x + 1) as usize
+}
+
+#[inline]
+pub fn block_light_index(x: i32, y: i32, z: i32) -> usize {
+    let r = BLOCK_LIGHT_RADIUS;
+    let size = BLOCK_LIGHT_SIZE;
+    ((y + r) as usize) * size * size + ((z + r) as usize) * size + (x + r) as usize
+}
+
+pub struct SectionLight {
+    pub column_tops: [i32; PADDED_AREA],
+    pub block: Option<BlockLightField>,
+}
+
+impl SectionLight {
+    pub fn unlit() -> Self {
+        Self {
+            column_tops: [i32::MIN / 2; PADDED_AREA],
+            block: None,
+        }
+    }
+
+    /// Небесный свет 0..1 в точке с мировой высотой `world_y`.
+    #[inline]
+    pub fn sky_at(&self, x: i32, world_y: i32, z: i32) -> f32 {
+        let top = self.column_tops[column_index(x, z)];
+        if world_y > top {
+            return 1.0;
+        }
+        let level = MAX_LIGHT - SKY_FALLOFF * (top - world_y);
+        level.max(0) as f32 / MAX_LIGHT as f32
+    }
 }
 
 #[repr(C)]
@@ -19,6 +67,8 @@ pub struct BlockVertex {
     pub ao: f32,
     pub shade: f32,
     pub emissive: f32,
+    pub sky_light: f32,
+    pub block_light: f32,
 }
 
 #[derive(Default)]
@@ -40,6 +90,8 @@ impl MeshData {
         ao: [f32; 4],
         shade: f32,
         emissive: f32,
+        sky: [f32; 4],
+        block: [f32; 4],
         flip: bool,
     ) {
         let base = self.vertices.len() as u32;
@@ -50,6 +102,8 @@ impl MeshData {
                 ao: ao[corner],
                 shade,
                 emissive,
+                sky_light: sky[corner],
+                block_light: block[corner],
             });
         }
         if flip {
@@ -62,14 +116,8 @@ impl MeshData {
                 base,
             ]);
         } else {
-            self.indices.extend_from_slice(&[
-                base,
-                base + 1,
-                base + 2,
-                base,
-                base + 2,
-                base + 3,
-            ]);
+            self.indices
+                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
         }
     }
 }
@@ -87,12 +135,42 @@ impl SectionMesh {
 }
 
 const CORNERS: [[[f32; 3]; 4]; FACE_COUNT] = [
-    [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0], [1.0, 0.0, 1.0]],
-    [[0.0, 0.0, 1.0], [0.0, 1.0, 1.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]],
-    [[0.0, 1.0, 0.0], [0.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, 0.0]],
-    [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
-    [[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]],
-    [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]],
+    [
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [1.0, 1.0, 1.0],
+        [1.0, 0.0, 1.0],
+    ],
+    [
+        [0.0, 0.0, 1.0],
+        [0.0, 1.0, 1.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0],
+    ],
+    [
+        [0.0, 1.0, 0.0],
+        [0.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [1.0, 1.0, 0.0],
+    ],
+    [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0],
+    ],
+    [
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [0.0, 1.0, 1.0],
+    ],
+    [
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 1.0, 0.0],
+    ],
 ];
 
 const FACE_UVS: [[[f32; 2]; 4]; FACE_COUNT] = [
@@ -119,8 +197,36 @@ pub fn mesh_section(
     origin: BlockPos,
     blocks: &PaddedBlocks,
     registry: &BlockRegistry,
+    light_input: &SectionLight,
 ) -> SectionMesh {
     let mut mesh = SectionMesh::default();
+    let mut sky_l = [0f32; PADDED_SIZE];
+    let mut block_l = [0f32; PADDED_SIZE];
+
+    for py in -1..=16i32 {
+        let world_y = origin.y + py;
+        for pz in -1..=16i32 {
+            for px in -1..=16i32 {
+                sky_l[padded_index(px, py, pz)] = light_input.sky_at(px, world_y, pz);
+            }
+        }
+    }
+
+    if let Some(field) = &light_input.block {
+        for py in -1..=16i32 {
+            for pz in -1..=16i32 {
+                for px in -1..=16i32 {
+                    block_l[padded_index(px, py, pz)] =
+                        field[block_light_index(px, py, pz)] as f32 / MAX_LIGHT as f32;
+                }
+            }
+        }
+    }
+
+    let light = LightFields {
+        sky: &sky_l,
+        block: &block_l,
+    };
     for y in 0..SECTION_SIZE {
         for z in 0..SECTION_SIZE {
             for x in 0..SECTION_SIZE {
@@ -134,18 +240,23 @@ pub fn mesh_section(
                         for face in Face::ALL {
                             let normal = face.normal();
                             let neighbor = BlockId(
-                                blocks[padded_index(
-                                    x + normal[0],
-                                    y + normal[1],
-                                    z + normal[2],
-                                )],
+                                blocks[padded_index(x + normal[0], y + normal[1], z + normal[2])],
                             );
                             if neighbor == block || registry.is_opaque(neighbor) {
                                 continue;
                             }
                             emit_cube_face(
-                                &mut mesh, origin, blocks, registry,
-                                x, y, z, block, face, def.render_layer == RenderLayer::Transparent,
+                                &mut mesh,
+                                origin,
+                                blocks,
+                                registry,
+                                &light,
+                                x,
+                                y,
+                                z,
+                                block,
+                                face,
+                                def.render_layer == RenderLayer::Transparent,
                             );
                         }
                     }
@@ -157,32 +268,45 @@ pub fn mesh_section(
                                 };
                                 let normal = face.normal();
                                 let neighbor = BlockId(
-                                    blocks[padded_index(
-                                        x + normal[0],
-                                        y + normal[1],
-                                        z + normal[2],
-                                    )],
+                                    blocks
+                                        [padded_index(x + normal[0], y + normal[1], z + normal[2])],
                                 );
-                                let (flush, full_span) =
-                                    face_flush_info(element, face);
+                                let (flush, full_span) = face_flush_info(element, face);
                                 let culled = (flush && full_span && neighbor == block)
-                                    || (flush
-                                        && full_span
-                                        && registry.is_opaque(neighbor));
+                                    || (flush && full_span && registry.is_opaque(neighbor));
                                 if culled {
                                     continue;
                                 }
-                            emit_element_face(
-                                &mut mesh, origin,
-                                x, y, z, block, element, face, tile,
-                                    flush && full_span, blocks, registry,
+                                emit_element_face(
+                                    &mut mesh,
+                                    origin,
+                                    blocks,
+                                    registry,
+                                    &light,
+                                    x,
+                                    y,
+                                    z,
+                                    block,
+                                    element,
+                                    face,
+                                    tile,
+                                    flush && full_span,
                                     def.render_layer == RenderLayer::Transparent,
                                 );
                             }
                         }
                     }
                     BlockModel::Cross(tile) => {
-                        emit_cross(&mut mesh, origin, x, y, z, *tile, registry.def(block).emissive);
+                        emit_cross(
+                            &mut mesh,
+                            origin,
+                            &light,
+                            x,
+                            y,
+                            z,
+                            *tile,
+                            registry.def(block).emissive,
+                        );
                     }
                 }
             }
@@ -207,12 +331,26 @@ fn face_flush_info(element: &BlockBox, face: Face) -> (bool, bool) {
     (flush, lo && hi)
 }
 
+pub struct LightFields<'a> {
+    pub sky: &'a [f32; PADDED_SIZE],
+    pub block: &'a [f32; PADDED_SIZE],
+}
+
+impl LightFields<'_> {
+    #[inline]
+    fn sample(&self, x: i32, y: i32, z: i32) -> (f32, f32) {
+        let idx = padded_index(x, y, z);
+        (self.sky[idx], self.block[idx])
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_cube_face(
     mesh: &mut SectionMesh,
     origin: BlockPos,
     blocks: &PaddedBlocks,
     registry: &BlockRegistry,
+    light: &LightFields,
     x: i32,
     y: i32,
     z: i32,
@@ -222,8 +360,18 @@ fn emit_cube_face(
 ) {
     let tile = registry.texture(block, face);
     emit_face_generic(
-        mesh, origin, blocks, registry,
-        x, y, z, block, face, tile, transparent,
+        mesh,
+        origin,
+        blocks,
+        registry,
+        light,
+        x,
+        y,
+        z,
+        block,
+        face,
+        tile,
+        transparent,
         true,
         |corner, axis| CORNERS[face as usize][corner][axis],
     );
@@ -233,6 +381,9 @@ fn emit_cube_face(
 fn emit_element_face(
     mesh: &mut SectionMesh,
     origin: BlockPos,
+    blocks: &PaddedBlocks,
+    registry: &BlockRegistry,
+    light: &LightFields,
     x: i32,
     y: i32,
     z: i32,
@@ -241,13 +392,21 @@ fn emit_element_face(
     face: Face,
     tile: lympha_world::block::TileId,
     ao_enabled: bool,
-    blocks: &PaddedBlocks,
-    registry: &BlockRegistry,
     transparent: bool,
 ) {
     emit_face_generic(
-        mesh, origin, blocks, registry,
-        x, y, z, block, face, tile, transparent,
+        mesh,
+        origin,
+        blocks,
+        registry,
+        light,
+        x,
+        y,
+        z,
+        block,
+        face,
+        tile,
+        transparent,
         ao_enabled,
         |corner, axis| {
             let offset = if CORNERS[face as usize][corner][axis] > 0.5 {
@@ -266,6 +425,7 @@ fn emit_face_generic(
     origin: BlockPos,
     blocks: &PaddedBlocks,
     registry: &BlockRegistry,
+    light: &LightFields,
     x: i32,
     y: i32,
     z: i32,
@@ -286,6 +446,8 @@ fn emit_face_generic(
     let base_z = z + normal[2];
     let mut ao = [3u8; 4];
     let mut ao_factors = [1.0f32; 4];
+    let mut sky_light = [0f32; 4];
+    let mut block_light = [0f32; 4];
     if ao_enabled {
         for corner in 0..4usize {
             let corner_offset_i = CORNERS[face as usize][corner];
@@ -299,18 +461,52 @@ fn emit_face_generic(
             let side2 = registry.is_opaque(BlockId(
                 blocks[padded_index(base_x + d2[0], base_y + d2[1], base_z + d2[2])],
             ));
-            let corner_solid = registry.is_opaque(BlockId(blocks[padded_index(
-                base_x + d1[0] + d2[0],
-                base_y + d1[1] + d2[1],
-                base_z + d1[2] + d2[2],
-            )]));
+            let corner_solid = registry.is_opaque(BlockId(
+                blocks[padded_index(
+                    base_x + d1[0] + d2[0],
+                    base_y + d1[1] + d2[1],
+                    base_z + d1[2] + d2[2],
+                )],
+            ));
             ao[corner] = if side1 && side2 {
                 0
             } else {
                 3 - (side1 as u8 + side2 as u8 + corner_solid as u8)
             };
             ao_factors[corner] = AO_LEVELS[ao[corner] as usize];
+
+            let mut sky_sum = light.sample(base_x, base_y, base_z).0;
+            let mut block_sum = light.sample(base_x, base_y, base_z).1;
+            let mut count = 1.0f32;
+            if !side1 {
+                let s = light.sample(base_x + d1[0], base_y + d1[1], base_z + d1[2]);
+                sky_sum += s.0;
+                block_sum += s.1;
+                count += 1.0;
+            }
+            if !side2 {
+                let s = light.sample(base_x + d2[0], base_y + d2[1], base_z + d2[2]);
+                sky_sum += s.0;
+                block_sum += s.1;
+                count += 1.0;
+            }
+            if !(side1 && side2) && !corner_solid {
+                let s = light.sample(
+                    base_x + d1[0] + d2[0],
+                    base_y + d1[1] + d2[1],
+                    base_z + d1[2] + d2[2],
+                );
+                sky_sum += s.0;
+                block_sum += s.1;
+                count += 1.0;
+            }
+            sky_light[corner] = sky_sum / count;
+            block_light[corner] = block_sum / count;
         }
+    } else {
+        let (sky, torch) = light.sample(base_x, base_y, base_z);
+        sky_light = [sky; 4];
+        block_light = [torch; 4];
     }
     let shade = FACE_SHADE[face as usize];
     let emissive = registry.def(block).emissive;
@@ -331,13 +527,23 @@ fn emit_face_generic(
         uvs[corner] = [(tile_u + uv[0]) * inv_tiles, (tile_v + uv[1]) * inv_tiles];
     }
     let flip = ao[0] + ao[2] > ao[1] + ao[3];
-    bucket.push_quad(corners, uvs, ao_factors, shade, emissive, flip);
+    bucket.push_quad(
+        corners,
+        uvs,
+        ao_factors,
+        shade,
+        emissive,
+        sky_light,
+        block_light,
+        flip,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
 fn emit_cross(
     mesh: &mut SectionMesh,
     origin: BlockPos,
+    light: &LightFields,
     x: i32,
     y: i32,
     z: i32,
@@ -351,7 +557,10 @@ fn emit_cross(
     let by = (origin.y + y) as f32;
     let bz = (origin.z + z) as f32;
     let inset = 0.146;
-    let light = 0.95;
+    let face_light = 0.95;
+    let light_at = light.sample(x, y, z);
+    let sky = [light_at.0; 4];
+    let torch = [light_at.1; 4];
     let planes = [
         [
             [bx + inset, by, bz + inset],
@@ -376,11 +585,13 @@ fn emit_cross(
             [(tile_u + 1.0) * inv, tile_v * inv],
             [tile_u * inv, tile_v * inv],
         ];
-        let lights = [light; 4];
-        mesh.opaque.push_quad(front, uvs, lights, 0.95, emissive, false);
+        let lights = [face_light; 4];
+        mesh.opaque
+            .push_quad(front, uvs, lights, 0.95, emissive, sky, torch, false);
         let back = [front[1], front[0], front[3], front[2]];
         let uvs_back = [uvs[1], uvs[0], uvs[3], uvs[2]];
-        mesh.opaque.push_quad(back, uvs_back, lights, 0.95, emissive, false);
+        mesh.opaque
+            .push_quad(back, uvs_back, lights, 0.95, emissive, sky, torch, false);
     }
 }
 
@@ -406,12 +617,85 @@ mod tests {
         padded
     }
 
+    fn open_sky() -> SectionLight {
+        SectionLight {
+            column_tops: [-1; PADDED_AREA],
+            block: None,
+        }
+    }
+
+    fn roofed(depth: i32) -> SectionLight {
+        SectionLight {
+            column_tops: [depth; PADDED_AREA],
+            block: None,
+        }
+    }
+
+    fn floodlit(level: u8) -> SectionLight {
+        SectionLight {
+            column_tops: [level as i32; PADDED_AREA],
+            block: Some(
+                vec![level; BLOCK_LIGHT_VOLUME]
+                    .into_boxed_slice()
+                    .try_into()
+                    .unwrap(),
+            ),
+        }
+    }
+
+    #[test]
+    fn open_sky_lights_every_vertex() {
+        let mesh = mesh_section(
+            BlockPos::new(0, 64, 0),
+            &padded_with(&[(8, 8, 8, 1)]),
+            &registry(),
+            &open_sky(),
+        );
+        assert!(mesh.opaque.vertices.iter().all(|v| v.sky_light == 1.0));
+        assert!(mesh.opaque.vertices.iter().all(|v| v.block_light == 0.0));
+    }
+
+    #[test]
+    fn deeply_roofed_section_gets_no_sky_light() {
+        let mesh = mesh_section(
+            BlockPos::new(0, 0, 0),
+            &padded_with(&[(8, 8, 8, 1)]),
+            &registry(),
+            &roofed(200),
+        );
+        assert!(!mesh.opaque.vertices.is_empty());
+        assert!(mesh.opaque.vertices.iter().all(|v| v.sky_light == 0.0));
+    }
+
+    #[test]
+    fn sky_light_fades_with_depth_under_the_top() {
+        let light = roofed(40);
+        assert_eq!(light.sky_at(0, 41, 0), 1.0);
+        assert_eq!(light.sky_at(0, 40, 0), 1.0);
+        // SKY_FALLOFF per block, clamped at zero once MAX_LIGHT is used up.
+        assert!((light.sky_at(0, 39, 0) - 13.0 / 15.0).abs() < 1e-6);
+        assert_eq!(light.sky_at(0, 40 - MAX_LIGHT / SKY_FALLOFF - 1, 0), 0.0);
+    }
+
+    #[test]
+    fn block_light_field_reaches_vertices() {
+        let mesh = mesh_section(
+            BlockPos::new(0, 0, 0),
+            &padded_with(&[(8, 8, 8, 1)]),
+            &registry(),
+            &floodlit(MAX_LIGHT as u8),
+        );
+        assert!(!mesh.opaque.vertices.is_empty());
+        assert!(mesh.opaque.vertices.iter().all(|v| v.block_light == 1.0));
+    }
+
     #[test]
     fn lone_block_emits_six_faces() {
         let mesh = mesh_section(
             BlockPos::new(100, 0, 100),
             &padded_with(&[(8, 8, 8, 1)]),
             &registry(),
+            &open_sky(),
         );
         assert_eq!(mesh.opaque.vertices.len(), 24);
         assert_eq!(mesh.opaque.indices.len(), 36);
@@ -424,6 +708,7 @@ mod tests {
             BlockPos::default(),
             &padded_with(&[(8, 8, 8, SLAB)]),
             &registry(),
+            &open_sky(),
         );
         assert_eq!(floating.opaque.indices.len() / 6, 6);
 
@@ -431,6 +716,7 @@ mod tests {
             BlockPos::default(),
             &padded_with(&[(8, 8, 8, SLAB), (8, 7, 8, 1)]),
             &registry(),
+            &open_sky(),
         );
         assert_eq!(
             on_ground.opaque.indices.len() / 6,
@@ -445,6 +731,7 @@ mod tests {
             BlockPos::default(),
             &padded_with(&[(8, 8, 8, FENCE)]),
             &registry(),
+            &open_sky(),
         );
         let faces = mesh.opaque.indices.len() / 6;
         assert!(faces >= 18, "fence has many element faces, got {faces}");
@@ -456,6 +743,7 @@ mod tests {
             BlockPos::default(),
             &padded_with(&[(8, 8, 8, GRASS_PLANT)]),
             &registry(),
+            &open_sky(),
         );
         assert_eq!(mesh.opaque.vertices.len(), 16);
         assert_eq!(mesh.opaque.indices.len(), 24);
@@ -467,6 +755,7 @@ mod tests {
             BlockPos::default(),
             &padded_with(&[(8, 8, 8, WATER)]),
             &registry(),
+            &open_sky(),
         );
         assert!(mesh.opaque.is_empty());
         assert!(!mesh.transparent.is_empty());
@@ -478,6 +767,7 @@ mod tests {
             BlockPos::default(),
             &padded_with(&[(8, 8, 8, WATER), (8, 9, 8, WATER)]),
             &registry(),
+            &open_sky(),
         );
         let faces = mesh.transparent.indices.len() / 6;
         assert_eq!(faces, 10, "5 faces each, shared planes culled");
@@ -489,6 +779,7 @@ mod tests {
             BlockPos::default(),
             &padded_with(&[(8, 8, 8, 3), (8, 8, 9, GRASS_PLANT)]),
             &registry(),
+            &open_sky(),
         );
         for vertex in mesh
             .opaque

@@ -18,8 +18,6 @@ use thiserror::Error;
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
-
-
 #[derive(Debug, Error)]
 pub enum RenderError {
     #[error("no suitable graphics adapter found")]
@@ -47,6 +45,9 @@ struct Uniforms {
 @group(0) @binding(3) var shadow_tex: texture_depth_2d;
 @group(0) @binding(4) var shadow_cmp: sampler_comparison;
 
+// Not fully black, so an unlit cave stays readable instead of turning into a void.
+const CAVE_FLOOR: f32 = 0.045;
+
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -55,6 +56,8 @@ struct VertexOutput {
     @location(3) emissive: f32,
     @location(4) world_position: vec3<f32>,
     @location(5) shadow_position: vec4<f32>,
+    @location(6) sky_light: f32,
+    @location(7) block_light: f32,
 };
 
 @vertex
@@ -64,6 +67,8 @@ fn vs_main(
     @location(2) ao: f32,
     @location(3) shade: f32,
     @location(4) emissive: f32,
+    @location(5) sky_light: f32,
+    @location(6) block_light: f32,
 ) -> VertexOutput {
     var out: VertexOutput;
     out.position = uniforms.view_proj * vec4<f32>(position, 1.0);
@@ -73,7 +78,19 @@ fn vs_main(
     out.emissive = emissive;
     out.world_position = position;
     out.shadow_position = uniforms.light_view_proj * vec4<f32>(position, 1.0);
+    out.sky_light = sky_light;
+    out.block_light = block_light;
     return out;
+}
+
+// params.x = shadow map on/off, params.y = sun intensity, params.z = ambient level.
+// Sky light gates every daylight term, so anything roofed over goes dark; block
+// light is independent of the time of day.
+fn surface_light(sky_light: f32, block_light: f32, shade: f32, sun_visibility: f32) -> f32 {
+    let sun = sky_light * uniforms.params.y * sun_visibility * shade;
+    let ambient = sky_light * uniforms.params.z;
+    let torch = block_light * 1.05;
+    return max(sun * 0.72 + ambient, torch);
 }
 
 fn sample_shadow(shadow_position: vec4<f32>) -> f32 {
@@ -98,10 +115,10 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     if (color.a < 0.05) {
         discard;
     }
-    let shadow = sample_shadow(input.shadow_position) * uniforms.params.x;
-    let sun = mix(0.42, input.shade, max(shadow, 0.0));
-    let light = input.ao * sun;
-    let lit = mix(light, 1.2, clamp(input.emissive, 0.0, 1.0));
+    // params.x == 0 means shadows are disabled: treat the whole world as lit.
+    let sun_visibility = mix(1.0, sample_shadow(input.shadow_position), uniforms.params.x);
+    let light = surface_light(input.sky_light, input.block_light, input.shade, sun_visibility);
+    let lit = mix(clamp(light * input.ao, CAVE_FLOOR, 1.25), 1.25, clamp(input.emissive, 0.0, 1.0));
     let distance = distance(input.world_position, uniforms.camera.xyz);
     let fog_start = uniforms.camera.w * 0.82;
     let fog = smoothstep(fog_start, uniforms.camera.w * 0.98, distance);
@@ -127,6 +144,8 @@ struct Uniforms {
 @group(0) @binding(4) var shadow_cmp: sampler_comparison;
 @group(1) @binding(0) var<uniform> time: vec4<f32>;
 
+const CAVE_FLOOR: f32 = 0.045;
+
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -135,6 +154,8 @@ struct VertexOutput {
     @location(3) emissive: f32,
     @location(4) world_position: vec3<f32>,
     @location(5) shadow_position: vec4<f32>,
+    @location(6) sky_light: f32,
+    @location(7) block_light: f32,
 };
 
 @vertex
@@ -144,6 +165,8 @@ fn vs_main(
     @location(2) ao: f32,
     @location(3) shade: f32,
     @location(4) emissive: f32,
+    @location(5) sky_light: f32,
+    @location(6) block_light: f32,
 ) -> VertexOutput {
     var out: VertexOutput;
     out.position = uniforms.view_proj * vec4<f32>(position, 1.0);
@@ -153,7 +176,19 @@ fn vs_main(
     out.emissive = emissive;
     out.world_position = position;
     out.shadow_position = uniforms.light_view_proj * vec4<f32>(position, 1.0);
+    out.sky_light = sky_light;
+    out.block_light = block_light;
     return out;
+}
+
+// params.x = shadow map on/off, params.y = sun intensity, params.z = ambient level.
+// Sky light gates every daylight term, so anything roofed over goes dark; block
+// light is independent of the time of day.
+fn surface_light(sky_light: f32, block_light: f32, shade: f32, sun_visibility: f32) -> f32 {
+    let sun = sky_light * uniforms.params.y * sun_visibility * shade;
+    let ambient = sky_light * uniforms.params.z;
+    let torch = block_light * 1.05;
+    return max(sun * 0.72 + ambient, torch);
 }
 
 fn sample_shadow(shadow_position: vec4<f32>) -> f32 {
@@ -179,9 +214,9 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let fog_start = uniforms.camera.w * 0.82;
     let fog = smoothstep(fog_start, uniforms.camera.w * 0.98, distance);
     let sky = uniforms.sky.rgb;
-    let shadow = sample_shadow(input.shadow_position) * uniforms.params.x;
-    let sun = mix(0.45, input.shade, max(shadow, 0.0));
-    var shaded = color.rgb * (input.ao * sun);
+    let sun_visibility = mix(1.0, sample_shadow(input.shadow_position), uniforms.params.x);
+    let light = surface_light(input.sky_light, input.block_light, input.shade, sun_visibility);
+    var shaded = color.rgb * clamp(light * input.ao, CAVE_FLOOR, 1.25);
     let shimmer = 0.88
         + 0.12 * sin(time.x * 1.6 + input.world_position.x * 1.7 + input.world_position.z * 2.3);
     shaded = shaded * shimmer;
@@ -412,9 +447,9 @@ impl Renderer {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
-                            FrameUniforms,
-                        >() as u64),
+                        min_binding_size: std::num::NonZeroU64::new(
+                            std::mem::size_of::<FrameUniforms>() as u64,
+                        ),
                     },
                     count: None,
                 },
@@ -569,6 +604,16 @@ impl Renderer {
                             shader_location: 4,
                             format: wgpu::VertexFormat::Float32,
                         },
+                        wgpu::VertexAttribute {
+                            offset: 32,
+                            shader_location: 5,
+                            format: wgpu::VertexFormat::Float32,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 36,
+                            shader_location: 6,
+                            format: wgpu::VertexFormat::Float32,
+                        },
                     ],
                 })],
             },
@@ -644,17 +689,15 @@ impl Renderer {
                 resource: highlight_offset_buffer.as_entire_binding(),
             }],
         });
-        let highlight_verts =
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("lympha-highlight-verts"),
-                contents: bytemuck::cast_slice(&CUBE_EDGE_VERTICES),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-        let highlight_module =
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("lympha-highlight"),
-                source: wgpu::ShaderSource::Wgsl(HIGHLIGHT_SHADER.into()),
-            });
+        let highlight_verts = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("lympha-highlight-verts"),
+            contents: bytemuck::cast_slice(&CUBE_EDGE_VERTICES),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let highlight_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lympha-highlight"),
+            source: wgpu::ShaderSource::Wgsl(HIGHLIGHT_SHADER.into()),
+        });
         let highlight_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("lympha-highlight-pl"),
             bind_group_layouts: &[Some(&highlight_camera_bgl), Some(&highlight_offset_bgl)],
@@ -826,6 +869,16 @@ impl Renderer {
                             shader_location: 4,
                             format: wgpu::VertexFormat::Float32,
                         },
+                        wgpu::VertexAttribute {
+                            offset: 32,
+                            shader_location: 5,
+                            format: wgpu::VertexFormat::Float32,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 36,
+                            shader_location: 6,
+                            format: wgpu::VertexFormat::Float32,
+                        },
                     ],
                 })],
             },
@@ -916,7 +969,8 @@ impl Renderer {
         self.shadow_extent = extent.max(64.0);
     }
 
-    pub fn set_vsync(&mut self, vsync: bool) {        let mode = if vsync {
+    pub fn set_vsync(&mut self, vsync: bool) {
+        let mode = if vsync {
             wgpu::PresentMode::AutoVsync
         } else {
             wgpu::PresentMode::AutoNoVsync
@@ -973,7 +1027,9 @@ impl Renderer {
     }
 
     pub fn remove_column(&mut self, pos: ChunkPos) {
-        self.store.sections.retain(|section, _| section.to_chunk() != pos);
+        self.store
+            .sections
+            .retain(|section, _| section.to_chunk() != pos);
     }
 
     pub fn section_count(&self) -> usize {
@@ -1056,8 +1112,11 @@ impl Renderer {
         };
         self.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-        self.queue
-            .write_buffer(&self.shadow_uniform, 0, bytemuck::bytes_of(&light_view_proj.to_cols_array_2d()));
+        self.queue.write_buffer(
+            &self.shadow_uniform,
+            0,
+            bytemuck::bytes_of(&light_view_proj.to_cols_array_2d()),
+        );
         let frustum = Frustum::from_view_proj(&view_proj);
         let light_frustum = Frustum::from_view_proj(&light_view_proj);
         if let Some(origin) = highlight {
@@ -1239,9 +1298,13 @@ impl Renderer {
             bytemuck::bytes_of(&[elapsed, 0.0f32, 0.0, 0.0]),
         );
         if let Some(frame) = ui {
-            frame
-                .layer
-                .update_buffers(&self.device, &self.queue, &mut encoder, frame.prims, &frame.screen);
+            frame.layer.update_buffers(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                frame.prims,
+                &frame.screen,
+            );
             {
                 let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("lympha-ui-pass"),

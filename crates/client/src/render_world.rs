@@ -1,39 +1,217 @@
-﻿use crossbeam_channel::{Receiver, Sender};
-use lympha_mesh::{mesh_section, PaddedBlocks, PADDED_SIZE};
+use crossbeam_channel::{Receiver, Sender};
+use lympha_mesh::{
+    BLOCK_LIGHT_RADIUS, BLOCK_LIGHT_VOLUME, BlockLightField, MAX_LIGHT, PADDED_AREA, PADDED_SIZE,
+    PaddedBlocks, SectionLight, block_light_index, column_index, mesh_section,
+};
 use lympha_protocol::ClientMessage;
 use lympha_render::camera::Camera;
 use lympha_world::block::{BlockId, BlockRegistry};
 use lympha_world::chunk::{Chunk, World};
-use lympha_world::{BlockPos, ChunkPos, SectionPos, WorldHeight, SECTION_SIZE};
-use std::collections::HashSet;
+use lympha_world::{BlockPos, ChunkPos, SECTION_SIZE, SectionPos, WorldHeight};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+/// Top-most opaque Y for each of the 16x16 columns of a chunk (index `lz * 16 + lx`).
+type ColumnTops = Arc<[i32; 256]>;
+/// World position of a light source and its level, 1..=15.
+type Emitter = (BlockPos, u8);
+
+fn emitter_level(registry: &BlockRegistry, block: u16) -> Option<u8> {
+    if block == 0 {
+        return None;
+    }
+    let emissive = registry.def(BlockId(block)).emissive;
+    if emissive <= 0.0 {
+        return None;
+    }
+    let level = (emissive.clamp(0.0, 1.0) * MAX_LIGHT as f32).round() as i32;
+    (level > 0).then_some(level as u8)
+}
+
+fn scan_column_tops(chunk: &Chunk, registry: &BlockRegistry) -> ColumnTops {
+    let mut tops = [-1i32; 256];
+    for lz in 0..16usize {
+        for lx in 0..16usize {
+            tops[lz * 16 + lx] = chunk.top_opaque_y(lx, lz, |id| registry.is_opaque(id));
+        }
+    }
+    Arc::new(tops)
+}
+
+fn scan_emitters(pos: ChunkPos, chunk: &Chunk, registry: &BlockRegistry) -> Vec<Emitter> {
+    let origin = pos.block_origin();
+    let mut found = Vec::new();
+    for (section_y, section) in chunk.sections.iter().enumerate() {
+        if section.is_empty() {
+            continue;
+        }
+        for ly in 0..16usize {
+            for lz in 0..16usize {
+                for lx in 0..16usize {
+                    let Some(level) = emitter_level(registry, section.get(lx, ly, lz)) else {
+                        continue;
+                    };
+                    found.push((
+                        BlockPos::new(
+                            origin.x + lx as i32,
+                            (section_y * 16 + ly) as i32,
+                            origin.z + lz as i32,
+                        ),
+                        level,
+                    ));
+                }
+            }
+        }
+    }
+    found
+}
+
 pub struct Neighborhood {
-    pub columns: Vec<(ChunkPos, Arc<Chunk>)>,
+    center: ChunkPos,
+    columns: [Option<Arc<Chunk>>; 9],
+    tops: [Option<ColumnTops>; 9],
+    emitters: Vec<Emitter>,
 }
 
 impl Neighborhood {
+    /// Slot of a column in the 3x3 grid around the center, if it is in the grid at all.
+    #[inline]
+    fn slot(&self, pos: ChunkPos) -> Option<usize> {
+        let dx = pos.x - self.center.x;
+        let dz = pos.z - self.center.z;
+        if !(-1..=1).contains(&dx) || !(-1..=1).contains(&dz) {
+            return None;
+        }
+        Some(((dz + 1) * 3 + (dx + 1)) as usize)
+    }
+
+    #[inline]
+    fn block_at(&self, pos: BlockPos) -> u16 {
+        match self
+            .slot(pos.chunk())
+            .and_then(|slot| self.columns[slot].as_ref())
+        {
+            Some(chunk) => chunk.get_block(pos),
+            None => 0,
+        }
+    }
+
     pub fn build_padded(&self, pos: SectionPos) -> PaddedBlocks {
         let origin = pos.block_origin();
         let mut padded: PaddedBlocks = Box::new([0u16; PADDED_SIZE]);
         for y in -1..=16i32 {
             for z in -1..=16i32 {
                 for x in -1..=16i32 {
-                    let world_pos = BlockPos::new(origin.x + x, origin.y + y, origin.z + z);
                     padded[lympha_mesh::padded_index(x, y, z)] =
-                        self.block_at(world_pos, world_pos.chunk());
+                        self.block_at(BlockPos::new(origin.x + x, origin.y + y, origin.z + z));
                 }
             }
         }
         padded
     }
 
-    fn block_at(&self, pos: BlockPos, chunk: ChunkPos) -> u16 {
-        self.columns
-            .iter()
-            .find(|(column_pos, _)| *column_pos == chunk)
-            .map(|(_, chunk)| chunk.get_block(pos))
-            .unwrap_or(0)
+    pub fn build_light(&self, pos: SectionPos, registry: &BlockRegistry) -> SectionLight {
+        SectionLight {
+            column_tops: self.build_column_tops(pos),
+            block: self.build_block_light(pos, registry),
+        }
+    }
+
+    /// Column tops for the 18x18 padded footprint. The value depends only on the column
+    /// itself, so neighbouring sections agree on it and skylight has no seams.
+    fn build_column_tops(&self, pos: SectionPos) -> [i32; PADDED_AREA] {
+        let origin = pos.block_origin();
+        // An unknown column counts as open sky: briefly too bright beats a black wall
+        // at the edge of the loaded area.
+        let mut tops = [-1i32; PADDED_AREA];
+        for z in -1..=16i32 {
+            for x in -1..=16i32 {
+                let world = BlockPos::new(origin.x + x, 0, origin.z + z);
+                let Some(slot) = self.slot(world.chunk()) else {
+                    continue;
+                };
+                let Some(column) = self.tops[slot].as_ref() else {
+                    continue;
+                };
+                let lx = world.x.rem_euclid(SECTION_SIZE) as usize;
+                let lz = world.z.rem_euclid(SECTION_SIZE) as usize;
+                tops[column_index(x, z)] = column[lz * 16 + lx];
+            }
+        }
+        tops
+    }
+
+    /// Block light flood fill over the section volume padded by `BLOCK_LIGHT_RADIUS`,
+    /// so a source lights across section borders. Only run when emitters are nearby.
+    fn build_block_light(
+        &self,
+        pos: SectionPos,
+        registry: &BlockRegistry,
+    ) -> Option<BlockLightField> {
+        if self.emitters.is_empty() {
+            return None;
+        }
+        let origin = pos.block_origin();
+        let r = BLOCK_LIGHT_RADIUS;
+        let range = -r..=(15 + r);
+
+        let mut field: BlockLightField = vec![0u8; BLOCK_LIGHT_VOLUME]
+            .into_boxed_slice()
+            .try_into()
+            .expect("block light field size");
+        let mut queue: Vec<(i32, i32, i32, u8)> = Vec::new();
+        for (emitter, level) in &self.emitters {
+            let (x, y, z) = (
+                emitter.x - origin.x,
+                emitter.y - origin.y,
+                emitter.z - origin.z,
+            );
+            if !range.contains(&x) || !range.contains(&y) || !range.contains(&z) {
+                continue;
+            }
+            let index = block_light_index(x, y, z);
+            if field[index] < *level {
+                field[index] = *level;
+                queue.push((x, y, z, *level));
+            }
+        }
+        if queue.is_empty() {
+            return None;
+        }
+
+        let mut head = 0usize;
+        while head < queue.len() {
+            let (x, y, z, level) = queue[head];
+            head += 1;
+            if level <= 1 || field[block_light_index(x, y, z)] > level {
+                continue;
+            }
+            let next = level - 1;
+            for (dx, dy, dz) in [
+                (1, 0, 0),
+                (-1, 0, 0),
+                (0, 1, 0),
+                (0, -1, 0),
+                (0, 0, 1),
+                (0, 0, -1),
+            ] {
+                let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+                if !range.contains(&nx) || !range.contains(&ny) || !range.contains(&nz) {
+                    continue;
+                }
+                let index = block_light_index(nx, ny, nz);
+                if field[index] >= next {
+                    continue;
+                }
+                let world = BlockPos::new(origin.x + nx, origin.y + ny, origin.z + nz);
+                if registry.is_opaque(BlockId(self.block_at(world))) {
+                    continue;
+                }
+                field[index] = next;
+                queue.push((nx, ny, nz, next));
+            }
+        }
+        Some(field)
     }
 }
 
@@ -44,6 +222,8 @@ pub struct RenderWorld {
     dirty: HashSet<SectionPos>,
     meshing: HashSet<SectionPos>,
     pending_chunks: HashSet<ChunkPos>,
+    tops: HashMap<ChunkPos, ColumnTops>,
+    emitters: HashMap<ChunkPos, Vec<Emitter>>,
     results_tx: Sender<(SectionPos, lympha_mesh::SectionMesh)>,
     results_rx: Receiver<(SectionPos, lympha_mesh::SectionMesh)>,
 }
@@ -58,6 +238,8 @@ impl RenderWorld {
             dirty: HashSet::new(),
             meshing: HashSet::new(),
             pending_chunks: HashSet::new(),
+            tops: HashMap::new(),
+            emitters: HashMap::new(),
             results_tx,
             results_rx,
         }
@@ -84,7 +266,15 @@ impl RenderWorld {
     }
 
     pub fn set_block(&mut self, pos: BlockPos, block: u16) {
+        let old = self.world.get_block(pos);
         self.world.set_block(pos, block);
+        self.refresh_column_top(pos);
+        let was_emitter = emitter_level(&self.registry, old);
+        let is_emitter = emitter_level(&self.registry, block);
+        if was_emitter != is_emitter {
+            self.refresh_emitters(pos.chunk());
+            self.mark_light_dirty(pos);
+        }
         let section = pos.section();
         let sections = self.height.sections() as i32;
         let insert = |dirty: &mut HashSet<SectionPos>, sp: SectionPos| {
@@ -117,6 +307,64 @@ impl RenderWorld {
         }
     }
 
+    /// Recompute the top-most opaque Y of the single column touched by an edit.
+    fn refresh_column_top(&mut self, pos: BlockPos) {
+        let chunk_pos = pos.chunk();
+        let Some(chunk) = self.world.column(chunk_pos) else {
+            return;
+        };
+        let lx = pos.x.rem_euclid(SECTION_SIZE) as usize;
+        let lz = pos.z.rem_euclid(SECTION_SIZE) as usize;
+        let top = chunk.top_opaque_y(lx, lz, |id| self.registry.is_opaque(id));
+        let entry = self
+            .tops
+            .entry(chunk_pos)
+            .or_insert_with(|| Arc::new([-1i32; 256]));
+        let previous = entry[lz * 16 + lx];
+        if previous == top {
+            return;
+        }
+        let mut updated = **entry;
+        updated[lz * 16 + lx] = top;
+        *entry = Arc::new(updated);
+        // Skylight changed for every block below the higher of the two tops;
+        // above it the column was, and stays, open sky.
+        let highest = previous.max(top);
+        let last = (highest.max(0) / SECTION_SIZE).min(self.height.sections() as i32 - 1);
+        for section_y in 0..=last {
+            self.dirty
+                .insert(SectionPos::new(chunk_pos.x, section_y, chunk_pos.z));
+        }
+    }
+
+    fn refresh_emitters(&mut self, pos: ChunkPos) {
+        let Some(chunk) = self.world.column(pos) else {
+            self.emitters.remove(&pos);
+            return;
+        };
+        let found = scan_emitters(pos, &chunk, &self.registry);
+        if found.is_empty() {
+            self.emitters.remove(&pos);
+        } else {
+            self.emitters.insert(pos, found);
+        }
+    }
+
+    /// Every section whose block light could have changed around `pos`.
+    fn mark_light_dirty(&mut self, pos: BlockPos) {
+        let sections = self.height.sections() as i32;
+        let r = BLOCK_LIGHT_RADIUS;
+        let min = BlockPos::new(pos.x - r, pos.y - r, pos.z - r).section();
+        let max = BlockPos::new(pos.x + r, pos.y + r, pos.z + r).section();
+        for sy in min.y.max(0)..=max.y.min(sections - 1) {
+            for sz in min.z..=max.z {
+                for sx in min.x..=max.x {
+                    self.dirty.insert(SectionPos::new(sx, sy, sz));
+                }
+            }
+        }
+    }
+
     pub fn set_column(&mut self, pos: ChunkPos, blocks: Vec<u16>) {
         self.pending_chunks.remove(&pos);
         let Some(chunk) = Chunk::from_flat(self.height.sections(), &blocks) else {
@@ -138,15 +386,29 @@ impl RenderWorld {
                 }
             }
         }
+        self.tops
+            .insert(pos, scan_column_tops(&chunk, &self.registry));
+        let emitters = scan_emitters(pos, &chunk, &self.registry);
         self.world.insert_column(pos, chunk);
         for section in dirty {
             self.dirty.insert(section);
+        }
+        if !emitters.is_empty() {
+            let positions: Vec<BlockPos> = emitters.iter().map(|(at, _)| *at).collect();
+            self.emitters.insert(pos, emitters);
+            for at in positions {
+                self.mark_light_dirty(at);
+            }
+        } else {
+            self.emitters.remove(&pos);
         }
     }
 
     pub fn unload_column(&mut self, pos: ChunkPos) {
         self.world.remove_column(pos);
         self.pending_chunks.remove(&pos);
+        self.tops.remove(&pos);
+        self.emitters.remove(&pos);
     }
 
     pub fn request_missing_chunks(
@@ -172,10 +434,7 @@ impl RenderWorld {
         }
         missing.sort_unstable_by_key(|entry| entry.0);
         for (_, pos) in missing.into_iter().take(budget) {
-            if to_server
-                .send(ClientMessage::RequestChunk { pos })
-                .is_err()
-            {
+            if to_server.send(ClientMessage::RequestChunk { pos }).is_err() {
                 return;
             }
             self.pending_chunks.insert(pos);
@@ -233,7 +492,8 @@ impl RenderWorld {
             let results_tx = self.results_tx.clone();
             rayon::spawn(move || {
                 let padded = neighborhood.build_padded(pos);
-                let mesh = mesh_section(pos.block_origin(), &padded, &registry);
+                let light = neighborhood.build_light(pos, &registry);
+                let mesh = mesh_section(pos.block_origin(), &padded, &registry, &light);
                 let _ = results_tx.send((pos, mesh));
             });
         }
@@ -244,19 +504,44 @@ impl RenderWorld {
 
     fn snapshot_neighborhood(&self, pos: SectionPos) -> Option<Neighborhood> {
         let center = pos.to_chunk();
-        let mut columns = Vec::with_capacity(9);
+        let mut columns: [Option<Arc<Chunk>>; 9] = std::array::from_fn(|_| None);
+        let mut tops: [Option<ColumnTops>; 9] = std::array::from_fn(|_| None);
+        let mut emitters: Vec<Emitter> = Vec::new();
+        let origin = pos.block_origin();
+        let r = BLOCK_LIGHT_RADIUS;
+        let mut present = false;
         for dz in -1..=1i32 {
             for dx in -1..=1i32 {
-                if let Some(chunk) = self.world.column(ChunkPos::new(center.x + dx, center.z + dz))
-                {
-                    columns.push((ChunkPos::new(center.x + dx, center.z + dz), chunk));
+                let slot = ((dz + 1) * 3 + (dx + 1)) as usize;
+                let neighbor = ChunkPos::new(center.x + dx, center.z + dz);
+                let Some(chunk) = self.world.column(neighbor) else {
+                    continue;
+                };
+                present = true;
+                columns[slot] = Some(chunk);
+                tops[slot] = self.tops.get(&neighbor).cloned();
+                if let Some(found) = self.emitters.get(&neighbor) {
+                    // Only sources that can still reach this section.
+                    emitters.extend(found.iter().copied().filter(|(at, _)| {
+                        at.x >= origin.x - r
+                            && at.x <= origin.x + 15 + r
+                            && at.y >= origin.y - r
+                            && at.y <= origin.y + 15 + r
+                            && at.z >= origin.z - r
+                            && at.z <= origin.z + 15 + r
+                    }));
                 }
             }
         }
-        if columns.is_empty() {
+        if !present {
             return None;
         }
-        Some(Neighborhood { columns })
+        Some(Neighborhood {
+            center,
+            columns,
+            tops,
+            emitters,
+        })
     }
 
     pub fn drain_mesh_results(&mut self) -> Vec<(SectionPos, lympha_mesh::SectionMesh)> {
@@ -267,7 +552,6 @@ impl RenderWorld {
         }
         results
     }
-
 }
 
 fn horizontal_neighbors(pos: ChunkPos) -> [ChunkPos; 4] {
@@ -324,6 +608,53 @@ mod tests {
         assert!(world.dirty.contains(&ChunkPos::new(0, 0).to_section(0)));
         assert!(world.dirty.contains(&ChunkPos::new(0, 0).to_section(3)));
         assert!(!world.dirty.contains(&ChunkPos::new(0, 0).to_section(4)));
+    }
+
+    fn glowstone() -> u16 {
+        BlockRegistry::builtin()
+            .by_name("glowstone")
+            .expect("builtin glowstone")
+            .0
+    }
+
+    #[test]
+    fn placing_a_light_source_dirties_the_whole_light_radius() {
+        let mut world = render_world();
+        world.set_column(ChunkPos::new(0, 0), sample_column());
+        world.dirty.clear();
+        world.set_block(BlockPos::new(8, 40, 8), glowstone());
+
+        // The source itself and a section a full radius away, in another column.
+        assert!(world.dirty.contains(&SectionPos::new(0, 2, 0)));
+        assert!(world.dirty.contains(&SectionPos::new(1, 3, 1)));
+        assert!(!world.dirty.contains(&SectionPos::new(2, 2, 0)));
+        assert_eq!(
+            world.emitters.get(&ChunkPos::new(0, 0)).map(Vec::len),
+            Some(1)
+        );
+
+        world.set_block(BlockPos::new(8, 40, 8), 0);
+        assert!(!world.emitters.contains_key(&ChunkPos::new(0, 0)));
+    }
+
+    #[test]
+    fn block_light_propagates_into_the_mesh() {
+        let mut world = render_world();
+        world.set_column(ChunkPos::new(0, 0), sample_column());
+        world.set_block(BlockPos::new(8, 6, 8), glowstone());
+        world.schedule_meshes(glam::Vec3::new(8.0, 8.0, 8.0), 64);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut lit = false;
+        while std::time::Instant::now() < deadline && !lit {
+            for (_, mesh) in world.drain_mesh_results() {
+                lit |= mesh.opaque.vertices.iter().any(|v| v.block_light > 0.0);
+            }
+            if !lit {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+        assert!(lit, "glowstone must light nearby geometry");
     }
 
     #[test]
