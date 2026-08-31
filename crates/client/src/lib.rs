@@ -333,7 +333,7 @@ impl Client {
             self.camera.position,
             self.camera.forward(),
             REACH,
-            |pos| self.render_world.block_at(pos) != 0,
+            |pos| self.is_targetable(pos),
         );
 
         if let Some(delay_ms) = self.auto_dig_at_ms {
@@ -341,7 +341,7 @@ impl Client {
                 self.auto_dig_done = true;
                 if let Some(hit) =
                     lympha_phys::raycast(self.camera.position, Vec3::NEG_Y, 300.0, |pos| {
-                        self.render_world.block_at(pos) != 0
+                        self.is_targetable(pos)
                     })
                 {
                     tracing::info!(
@@ -375,6 +375,11 @@ impl Client {
         );
         self.render_world.block_at(feet_block) == self.water_id
             || self.render_world.block_at(head_block) == self.water_id
+    }
+
+    fn is_targetable(&self, pos: BlockPos) -> bool {
+        let block = self.render_world.block_at(pos);
+        block != 0 && block != self.water_id
     }
 
     fn stream_chunks(&mut self) {

@@ -83,11 +83,12 @@ fn sample_shadow(shadow_position: vec4<f32>) -> f32 {
     }
     let texel = 1.0 / 2048.0;
     let ref_depth = sp.z - 0.0022;
+    let uv = vec2<f32>(sp.x, 1.0 - sp.y);
     var sum = 0.0;
-    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, sp.xy, ref_depth);
-    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, sp.xy + vec2<f32>(texel, 0.0), ref_depth);
-    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, sp.xy + vec2<f32>(0.0, texel), ref_depth);
-    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, sp.xy + vec2<f32>(texel, texel), ref_depth);
+    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv, ref_depth);
+    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv + vec2<f32>(texel, 0.0), ref_depth);
+    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv + vec2<f32>(0.0, texel), ref_depth);
+    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv + vec2<f32>(texel, texel), ref_depth);
     return sum / 4.0;
 }
 
@@ -162,11 +163,12 @@ fn sample_shadow(shadow_position: vec4<f32>) -> f32 {
     }
     let texel = 1.0 / 2048.0;
     let ref_depth = sp.z - 0.0022;
+    let uv = vec2<f32>(sp.x, 1.0 - sp.y);
     var sum = 0.0;
-    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, sp.xy, ref_depth);
-    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, sp.xy + vec2<f32>(texel, 0.0), ref_depth);
-    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, sp.xy + vec2<f32>(0.0, texel), ref_depth);
-    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, sp.xy + vec2<f32>(texel, texel), ref_depth);
+    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv, ref_depth);
+    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv + vec2<f32>(texel, 0.0), ref_depth);
+    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv + vec2<f32>(0.0, texel), ref_depth);
+    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv + vec2<f32>(texel, texel), ref_depth);
     return sum / 4.0;
 }
 

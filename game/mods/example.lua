@@ -21,8 +21,8 @@ for _, name in ipairs({ "grass", "snow", "sand", "dirt", "stone" }) do
     lympha.register_block {
         name = name,
         on_break = function(pos)
-            lympha.set_block({ x = pos.x, y = pos.y + 1, z = pos.z }, "snow")
-            lympha.log("the " .. name .. " left a snow gift")
+            lympha.log("broke " .. name)
+            
         end,
     }
 end
