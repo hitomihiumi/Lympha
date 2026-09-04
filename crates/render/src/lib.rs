@@ -117,9 +117,10 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     }
     // params.x == 0 means shadows are disabled: treat the whole world as lit.
     let sun_visibility = mix(1.0, sample_shadow(input.shadow_position), uniforms.params.x);
-    let light = surface_light(input.sky_light, input.block_light, input.shade, sun_visibility);
-    let lit = mix(clamp(light * input.ao, CAVE_FLOOR, 1.25), 1.25, clamp(input.emissive, 0.0, 1.0));
     let distance = distance(input.world_position, uniforms.camera.xyz);
+    let held = clamp(1.15 - distance / 15.0, 0.0, 1.0) * 0.9;
+    let light = max(surface_light(input.sky_light, input.block_light, input.shade, sun_visibility), held);
+    let lit = mix(clamp(light * input.ao, CAVE_FLOOR, 1.25), 1.25, clamp(input.emissive, 0.0, 1.0));
     let fog_start = uniforms.camera.w * 0.82;
     let fog = smoothstep(fog_start, uniforms.camera.w * 0.98, distance);
     let sky = uniforms.sky.rgb;
@@ -215,7 +216,8 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let fog = smoothstep(fog_start, uniforms.camera.w * 0.98, distance);
     let sky = uniforms.sky.rgb;
     let sun_visibility = mix(1.0, sample_shadow(input.shadow_position), uniforms.params.x);
-    let light = surface_light(input.sky_light, input.block_light, input.shade, sun_visibility);
+    let held = clamp(1.15 - distance / 15.0, 0.0, 1.0) * 0.9;
+    let light = max(surface_light(input.sky_light, input.block_light, input.shade, sun_visibility), held);
     var shaded = color.rgb * clamp(light * input.ao, CAVE_FLOOR, 1.25);
     let shimmer = 0.88
         + 0.12 * sin(time.x * 1.6 + input.world_position.x * 1.7 + input.world_position.z * 2.3);

@@ -878,8 +878,6 @@ impl ApplicationHandler for Client {
                     );
                 });
                 if self.settings.captured {
-                    // РџСЂРѕР·СЂР°С‡РЅС‹Р№ bitmap-РєСѓСЂСЃРѕСЂ: СЃРєСЂС‹РІР°РµС‚ РєСѓСЂСЃРѕСЂ, РЅРµ Р°РєС‚РёРІРёСЂСѓСЏ
-                    // С„Р»Р°Рі HIDDEN (РєРѕС‚РѕСЂС‹Р№ РІ winit 0.30 Р·Р°Р¶РёРјР°РµС‚ РјС‹С€СЊ РІ С†РµРЅС‚СЂ).
                     full_output.platform_output.cursor_image =
                         Some(self.transparent_cursor.clone());
                 }
