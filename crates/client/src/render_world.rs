@@ -8,8 +8,14 @@ use lympha_render::camera::Camera;
 use lympha_world::block::{BlockId, BlockRegistry};
 use lympha_world::chunk::{Chunk, World};
 use lympha_world::{BlockPos, ChunkPos, SECTION_SIZE, SectionPos, WorldHeight};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+
+/// How many chunk columns are uploaded into the GPU opacity window per frame.
+const RT_UPLOAD_BUDGET: usize = 24;
+/// Extra chunks added on every side of the view radius so the sun rays of
+/// edge-of-view geometry still have voxels to traverse.
+const RT_MARGIN_CHUNKS: i32 = 2;
 
 /// Top-most opaque Y for each of the 16x16 columns of a chunk (index `lz * 16 + lx`).
 type ColumnTops = Arc<[i32; 256]>;
@@ -224,6 +230,9 @@ pub struct RenderWorld {
     pending_chunks: HashSet<ChunkPos>,
     tops: HashMap<ChunkPos, ColumnTops>,
     emitters: HashMap<ChunkPos, Vec<Emitter>>,
+    rt_origin: [i32; 3],
+    rt_size: [u32; 3],
+    rt_pending: BTreeSet<ChunkPos>,
     results_tx: Sender<(SectionPos, lympha_mesh::SectionMesh)>,
     results_rx: Receiver<(SectionPos, lympha_mesh::SectionMesh)>,
 }
@@ -240,6 +249,9 @@ impl RenderWorld {
             pending_chunks: HashSet::new(),
             tops: HashMap::new(),
             emitters: HashMap::new(),
+            rt_origin: [0, 0, 0],
+            rt_size: [1, 1, 1],
+            rt_pending: BTreeSet::new(),
             results_tx,
             results_rx,
         }
@@ -409,6 +421,101 @@ impl RenderWorld {
         self.pending_chunks.remove(&pos);
         self.tops.remove(&pos);
         self.emitters.remove(&pos);
+        self.rt_pending.remove(&pos);
+    }
+
+    pub fn is_opaque_voxel(&self, pos: BlockPos) -> bool {
+        self.registry
+            .is_opaque(BlockId(self.world.get_block(pos)))
+    }
+
+    /// Opacity bytes for one chunk column in the compact `x + 16*y` layout used by
+    /// `Renderer::write_voxels` for a `[16, 256, 1]` region.
+    fn rt_pack_column(&self, pos: ChunkPos) -> Option<Box<[u8; 4096]>> {
+        let chunk = self.world.column(pos)?;
+        let origin = pos.block_origin();
+        let mut packed = Box::new([0u8; 4096]);
+        let height = self.height.blocks() as usize;
+        for y in 0..height {
+            for x in 0..SECTION_SIZE {
+                let id = chunk.get_block(BlockPos::new(
+                    origin.x + x as i32,
+                    y as i32,
+                    origin.z,
+                ));
+                if self.registry.is_opaque(BlockId(id)) {
+                    packed[x as usize + SECTION_SIZE as usize * y] = 1;
+                }
+            }
+        }
+        Some(packed)
+    }
+
+    /// Keep the GPU voxel opacity window centered on the camera and stream the
+    /// chunk columns inside it to the renderer.
+    pub fn rt_update(
+        &mut self,
+        camera: &Camera,
+        radius_chunks: i32,
+        renderer: &mut lympha_render::Renderer,
+    ) {
+        let span_chunks = radius_chunks * 2 + 2 * RT_MARGIN_CHUNKS;
+        let size = [
+            (span_chunks * SECTION_SIZE as i32) as u32,
+            self.height.blocks() as u32,
+            (span_chunks * SECTION_SIZE as i32) as u32,
+        ];
+        let origin = [
+            (camera.position.x as i32 - size[0] as i32 / 2) & !15,
+            0,
+            (camera.position.z as i32 - size[2] as i32 / 2) & !15,
+        ];
+        if renderer.ensure_world_window(origin, size) {
+            self.rt_origin = origin;
+            self.rt_size = size;
+            self.rt_pending.clear();
+            let min = ChunkPos::new(
+                origin[0].div_euclid(SECTION_SIZE as i32),
+                origin[2].div_euclid(SECTION_SIZE as i32),
+            );
+            let span = span_chunks;
+            for dz in 0..span {
+                for dx in 0..span {
+                    let pos = ChunkPos::new(min.x + dx, min.z + dz);
+                    if self.world.contains_column(pos) {
+                        self.rt_pending.insert(pos);
+                    }
+                }
+            }
+        }
+        let mut uploaded = 0usize;
+        while uploaded < RT_UPLOAD_BUDGET {
+            let Some(pos) = self.rt_pending.pop_first() else {
+                break;
+            };
+            let origin = pos.block_origin();
+            let inside = origin.x >= self.rt_origin[0]
+                && origin.z >= self.rt_origin[2]
+                && (origin.x + SECTION_SIZE as i32) <= self.rt_origin[0] + self.rt_size[0] as i32
+                && (origin.z + SECTION_SIZE as i32) <= self.rt_origin[2] + self.rt_size[2] as i32;
+            if !inside {
+                continue;
+            }
+            let Some(packed) = self.rt_pack_column(pos) else {
+                continue;
+            };
+            renderer.write_voxels(
+                [origin.x, 0, origin.z],
+                [SECTION_SIZE as u32, self.rt_size[1], 1],
+                packed.as_slice(),
+            );
+            uploaded += 1;
+        }
+    }
+
+    /// Push a freshly loaded column into the GPU opacity upload queue.
+    pub fn rt_on_column_loaded(&mut self, pos: ChunkPos) {
+        self.rt_pending.insert(pos);
     }
 
     pub fn request_missing_chunks(

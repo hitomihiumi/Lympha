@@ -34,16 +34,16 @@ const TERRAIN_SHADER: &str = r#"
 struct Uniforms {
     view_proj: mat4x4<f32>,
     camera: vec4<f32>,
-    light_view_proj: mat4x4<f32>,
+    sun_dir: vec4<f32>,
     params: vec4<f32>,
     sky: vec4<f32>,
+    world_origin: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var atlas: texture_2d<f32>;
 @group(0) @binding(2) var atlas_sampler: sampler;
-@group(0) @binding(3) var shadow_tex: texture_depth_2d;
-@group(0) @binding(4) var shadow_cmp: sampler_comparison;
+@group(0) @binding(3) var world_tex: texture_3d<u32>;
 
 // Not fully black, so an unlit cave stays readable instead of turning into a void.
 const CAVE_FLOOR: f32 = 0.045;
@@ -55,9 +55,8 @@ struct VertexOutput {
     @location(2) shade: f32,
     @location(3) emissive: f32,
     @location(4) world_position: vec3<f32>,
-    @location(5) shadow_position: vec4<f32>,
-    @location(6) sky_light: f32,
-    @location(7) block_light: f32,
+    @location(5) sky_light: f32,
+    @location(6) block_light: f32,
 };
 
 @vertex
@@ -77,13 +76,12 @@ fn vs_main(
     out.shade = shade;
     out.emissive = emissive;
     out.world_position = position;
-    out.shadow_position = uniforms.light_view_proj * vec4<f32>(position, 1.0);
     out.sky_light = sky_light;
     out.block_light = block_light;
     return out;
 }
 
-// params.x = shadow map on/off, params.y = sun intensity, params.z = ambient level.
+// params.x = ray-traced shadows on/off, params.y = sun intensity, params.z = ambient level.
 // Sky light gates every daylight term, so anything roofed over goes dark; block
 // light is independent of the time of day.
 fn surface_light(sky_light: f32, block_light: f32, shade: f32, sun_visibility: f32) -> f32 {
@@ -93,20 +91,63 @@ fn surface_light(sky_light: f32, block_light: f32, shade: f32, sun_visibility: f
     return max(sun * 0.72 + ambient, torch);
 }
 
-fn sample_shadow(shadow_position: vec4<f32>) -> f32 {
-    let sp = shadow_position.xyz / shadow_position.w;
-    if (sp.x < 0.0 || sp.x > 1.0 || sp.y < 0.0 || sp.y > 1.0 || sp.z > 1.0) {
-        return 1.0;
+// The world texture stores opacity per voxel as (x, z, y); see Renderer::ensure_world_window.
+fn voxel_opaque(x: i32, y: i32, z: i32) -> bool {
+    let dim = vec3<i32>(textureDimensions(world_tex));
+    let q = vec3<i32>(x, z, y) - vec3<i32>(uniforms.world_origin.xyz);
+    if (q.x < 0 || q.y < 0 || q.z < 0 || q.x >= dim.x || q.y >= dim.y || q.z >= dim.z) {
+        return false;
     }
-    let texel = 1.0 / 2048.0;
-    let ref_depth = sp.z - 0.0022;
-    let uv = vec2<f32>(sp.x, 1.0 - sp.y);
-    var sum = 0.0;
-    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv, ref_depth);
-    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv + vec2<f32>(texel, 0.0), ref_depth);
-    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv + vec2<f32>(0.0, texel), ref_depth);
-    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv + vec2<f32>(texel, texel), ref_depth);
-    return sum / 4.0;
+    return textureLoad(world_tex, q, 0).x > 0u;
+}
+
+// Amanatides-Woo voxel traversal towards the sun. Returns 1.0 when the ray
+// escapes to the sky and 0.0 when an opaque voxel blocks it.
+fn trace_sun(p0: vec3<f32>, dir: vec3<f32>, max_dist: f32) -> f32 {
+    let d = normalize(dir);
+    var pos = vec3<i32>(floor(p0));
+    let sgn = sign(d);
+    let live = abs(d) > vec3<f32>(1e-6);
+    let delta = select(vec3<f32>(1e9), abs(1.0 / d), live);
+    let boundary = vec3<f32>(pos) + max(sgn, vec3<f32>(0.0));
+    var tmax = select(vec3<f32>(1e9), (boundary - p0) / d, live);
+    var t = 0.0;
+    for (var i = 0; i < 64; i = i + 1) {
+        if (tmax.x < tmax.y && tmax.x < tmax.z) {
+            t = tmax.x;
+            pos.x = pos.x + i32(sgn.x);
+            tmax.x = tmax.x + delta.x;
+        } else if (tmax.y < tmax.z) {
+            t = tmax.y;
+            pos.y = pos.y + i32(sgn.y);
+            tmax.y = tmax.y + delta.y;
+        } else {
+            t = tmax.z;
+            pos.z = pos.z + i32(sgn.z);
+            tmax.z = tmax.z + delta.z;
+        }
+        if (t > max_dist) {
+            return 1.0;
+        }
+        if (voxel_opaque(pos.x, pos.y, pos.z)) {
+            return 0.0;
+        }
+    }
+    return 1.0;
+}
+
+// Three rays with sub-voxel origin jitter give cheap penumbra softness.
+fn sun_visibility(world_pos: vec3<f32>) -> f32 {
+    // sun_dir points from the sun towards the ground, so rays march along -sun_dir.
+    let sun = -normalize(uniforms.sun_dir.xyz);
+    let p0 = world_pos + sun * 0.02;
+    let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(sun.y) > 0.99);
+    let t1 = normalize(cross(sun, up));
+    let t2 = cross(sun, t1);
+    var sum = trace_sun(p0, sun, uniforms.sun_dir.w);
+    sum = sum + trace_sun(p0 + (t1 + t2) * 0.28, sun, uniforms.sun_dir.w);
+    sum = sum + trace_sun(p0 + (t2 - t1) * 0.28, sun, uniforms.sun_dir.w);
+    return sum / 3.0;
 }
 
 @fragment
@@ -115,8 +156,8 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     if (color.a < 0.05) {
         discard;
     }
-    // params.x == 0 means shadows are disabled: treat the whole world as lit.
-    let sun_visibility = mix(1.0, sample_shadow(input.shadow_position), uniforms.params.x);
+    let traced = select(1.0, sun_visibility(input.world_position), uniforms.params.x > 0.5);
+    let sun_visibility = mix(1.0, traced, step(0.04, uniforms.params.y));
     let distance = distance(input.world_position, uniforms.camera.xyz);
     let held = clamp(1.15 - distance / 15.0, 0.0, 1.0) * 0.9;
     let light = max(surface_light(input.sky_light, input.block_light, input.shade, sun_visibility), held);
@@ -133,17 +174,19 @@ const WATER_SHADER: &str = r#"
 struct Uniforms {
     view_proj: mat4x4<f32>,
     camera: vec4<f32>,
-    light_view_proj: mat4x4<f32>,
+    sun_dir: vec4<f32>,
     params: vec4<f32>,
     sky: vec4<f32>,
+    world_origin: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var atlas: texture_2d<f32>;
 @group(0) @binding(2) var atlas_sampler: sampler;
-@group(0) @binding(3) var shadow_tex: texture_depth_2d;
-@group(0) @binding(4) var shadow_cmp: sampler_comparison;
+@group(0) @binding(3) var world_tex: texture_3d<u32>;
 @group(1) @binding(0) var<uniform> time: vec4<f32>;
+@group(2) @binding(0) var scene_depth: texture_2d<f32>;
+@group(2) @binding(1) var scene_color: texture_2d<f32>;
 
 const CAVE_FLOOR: f32 = 0.045;
 
@@ -154,9 +197,8 @@ struct VertexOutput {
     @location(2) shade: f32,
     @location(3) emissive: f32,
     @location(4) world_position: vec3<f32>,
-    @location(5) shadow_position: vec4<f32>,
-    @location(6) sky_light: f32,
-    @location(7) block_light: f32,
+    @location(5) sky_light: f32,
+    @location(6) block_light: f32,
 };
 
 @vertex
@@ -176,15 +218,12 @@ fn vs_main(
     out.shade = shade;
     out.emissive = emissive;
     out.world_position = position;
-    out.shadow_position = uniforms.light_view_proj * vec4<f32>(position, 1.0);
     out.sky_light = sky_light;
     out.block_light = block_light;
     return out;
 }
 
-// params.x = shadow map on/off, params.y = sun intensity, params.z = ambient level.
-// Sky light gates every daylight term, so anything roofed over goes dark; block
-// light is independent of the time of day.
+// params.x = ray-traced shadows on/off, params.y = sun intensity, params.z = ambient level.
 fn surface_light(sky_light: f32, block_light: f32, shade: f32, sun_visibility: f32) -> f32 {
     let sun = sky_light * uniforms.params.y * sun_visibility * shade;
     let ambient = sky_light * uniforms.params.z;
@@ -192,20 +231,120 @@ fn surface_light(sky_light: f32, block_light: f32, shade: f32, sun_visibility: f
     return max(sun * 0.72 + ambient, torch);
 }
 
-fn sample_shadow(shadow_position: vec4<f32>) -> f32 {
-    let sp = shadow_position.xyz / shadow_position.w;
-    if (sp.x < 0.0 || sp.x > 1.0 || sp.y < 0.0 || sp.y > 1.0 || sp.z > 1.0) {
-        return 1.0;
+fn voxel_opaque(x: i32, y: i32, z: i32) -> bool {
+    let dim = vec3<i32>(textureDimensions(world_tex));
+    let q = vec3<i32>(x, z, y) - vec3<i32>(uniforms.world_origin.xyz);
+    if (q.x < 0 || q.y < 0 || q.z < 0 || q.x >= dim.x || q.y >= dim.y || q.z >= dim.z) {
+        return false;
     }
-    let texel = 1.0 / 2048.0;
-    let ref_depth = sp.z - 0.0022;
-    let uv = vec2<f32>(sp.x, 1.0 - sp.y);
-    var sum = 0.0;
-    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv, ref_depth);
-    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv + vec2<f32>(texel, 0.0), ref_depth);
-    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv + vec2<f32>(0.0, texel), ref_depth);
-    sum = sum + textureSampleCompareLevel(shadow_tex, shadow_cmp, uv + vec2<f32>(texel, texel), ref_depth);
-    return sum / 4.0;
+    return textureLoad(world_tex, q, 0).x > 0u;
+}
+
+fn trace_sun(p0: vec3<f32>, dir: vec3<f32>, max_dist: f32) -> f32 {
+    let d = normalize(dir);
+    var pos = vec3<i32>(floor(p0));
+    let sgn = sign(d);
+    let live = abs(d) > vec3<f32>(1e-6);
+    let delta = select(vec3<f32>(1e9), abs(1.0 / d), live);
+    let boundary = vec3<f32>(pos) + max(sgn, vec3<f32>(0.0));
+    var tmax = select(vec3<f32>(1e9), (boundary - p0) / d, live);
+    var t = 0.0;
+    for (var i = 0; i < 64; i = i + 1) {
+        if (tmax.x < tmax.y && tmax.x < tmax.z) {
+            t = tmax.x;
+            pos.x = pos.x + i32(sgn.x);
+            tmax.x = tmax.x + delta.x;
+        } else if (tmax.y < tmax.z) {
+            t = tmax.y;
+            pos.y = pos.y + i32(sgn.y);
+            tmax.y = tmax.y + delta.y;
+        } else {
+            t = tmax.z;
+            pos.z = pos.z + i32(sgn.z);
+            tmax.z = tmax.z + delta.z;
+        }
+        if (t > max_dist) {
+            return 1.0;
+        }
+        if (voxel_opaque(pos.x, pos.y, pos.z)) {
+            return 0.0;
+        }
+    }
+    return 1.0;
+}
+
+fn sun_visibility(world_pos: vec3<f32>) -> f32 {
+    // sun_dir points from the sun towards the ground, so rays march along -sun_dir.
+    let sun = -normalize(uniforms.sun_dir.xyz);
+    let p0 = world_pos + sun * 0.02;
+    let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(sun.y) > 0.99);
+    let t1 = normalize(cross(sun, up));
+    let t2 = cross(sun, t1);
+    var sum = trace_sun(p0, sun, uniforms.sun_dir.w);
+    sum = sum + trace_sun(p0 + (t1 + t2) * 0.28, sun, uniforms.sun_dir.w);
+    sum = sum + trace_sun(p0 + (t2 - t1) * 0.28, sun, uniforms.sun_dir.w);
+    return sum / 3.0;
+}
+
+fn to_screen(world: vec3<f32>) -> vec4<f32> {
+    let clip = uniforms.view_proj * vec4<f32>(world, 1.0);
+    if (clip.w <= 0.0) {
+        return vec4<f32>(-1.0);
+    }
+    let ndc = clip.xyz / clip.w;
+    return vec4<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, ndc.z, 1.0);
+}
+
+// Screen-space ray march against the depth buffer, with a binary-search
+// refinement; on a hit the already rendered scene is sampled as the mirror
+// image, otherwise the ray escapes to the sky.
+fn ssr_color(world_pos: vec3<f32>, sky: vec3<f32>) -> vec3<f32> {
+    let view = normalize(world_pos - uniforms.camera.xyz);
+    let r = reflect(view, vec3<f32>(0.0, 1.0, 0.0));
+    if (r.y < 0.03) {
+        return sky;
+    }
+    let dim = vec2<f32>(textureDimensions(scene_depth));
+    var t_prev = 0.0;
+    var t = 0.4;
+    var hit = vec2<f32>(-1.0);
+    for (var i = 0; i < 24; i = i + 1) {
+        let s = to_screen(world_pos + r * t);
+        if (s.w <= 0.0 || s.x < 0.0 || s.x > 1.0 || s.y < 0.0 || s.y > 1.0) {
+            break;
+        }
+        let depth = textureLoad(scene_depth, vec2<i32>(floor(s.xy * dim)), 0).x;
+        if (s.z > depth + 0.00025) {
+            var lo = t_prev;
+            var hi = t;
+            for (var j = 0; j < 6; j = j + 1) {
+                let mid = (lo + hi) * 0.5;
+                let sm = to_screen(world_pos + r * mid);
+                if (sm.w <= 0.0) {
+                    lo = mid;
+                    continue;
+                }
+                let dm = textureLoad(scene_depth, vec2<i32>(floor(sm.xy * dim)), 0).x;
+                if (sm.z > dm + 0.00025) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            hit = to_screen(world_pos + r * hi).xy;
+            break;
+        }
+        t_prev = t;
+        t = t * 1.4 + 0.12;
+        if (t > 48.0) {
+            break;
+        }
+    }
+    if (hit.x < 0.0) {
+        return sky;
+    }
+    let cdim = vec2<f32>(textureDimensions(scene_color));
+    return textureLoad(scene_color, vec2<i32>(floor(hit * cdim)), 0).rgb;
 }
 
 @fragment
@@ -215,14 +354,23 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let fog_start = uniforms.camera.w * 0.82;
     let fog = smoothstep(fog_start, uniforms.camera.w * 0.98, distance);
     let sky = uniforms.sky.rgb;
-    let sun_visibility = mix(1.0, sample_shadow(input.shadow_position), uniforms.params.x);
+    let traced = select(1.0, sun_visibility(input.world_position), uniforms.params.x > 0.5);
+    let sun_visibility = mix(1.0, traced, step(0.04, uniforms.params.y));
     let held = clamp(1.15 - distance / 15.0, 0.0, 1.0) * 0.9;
     let light = max(surface_light(input.sky_light, input.block_light, input.shade, sun_visibility), held);
     var shaded = color.rgb * clamp(light * input.ao, CAVE_FLOOR, 1.25);
     let shimmer = 0.88
         + 0.12 * sin(time.x * 1.6 + input.world_position.x * 1.7 + input.world_position.z * 2.3);
     shaded = shaded * shimmer;
-    return vec4<f32>(mix(shaded, sky, fog), 0.72);
+    let view = normalize(input.world_position - uniforms.camera.xyz);
+    let fresnel = 0.035 + 0.5 * pow(clamp(1.0 + view.y, 0.0, 1.0), 5.0);
+    let reflection = select(
+        ssr_color(input.world_position, sky),
+        sky,
+        distance > uniforms.camera.w * 0.82,
+    );
+    let combined = mix(shaded, reflection, clamp(fresnel * 1.6, 0.0, 0.85));
+    return vec4<f32>(mix(combined, sky, fog), 0.72);
 }
 "#;
 
@@ -269,9 +417,10 @@ const CUBE_EDGE_VERTICES: [[f32; 3]; 24] = [
 struct FrameUniforms {
     view_proj: [[f32; 4]; 4],
     camera: [f32; 4],
-    light_view_proj: [[f32; 4]; 4],
+    sun_dir: [f32; 4],
     params: [f32; 4],
     sky: [f32; 4],
+    world_origin: [f32; 4],
 }
 
 pub struct FrameParams<'a, 'b> {
@@ -284,7 +433,10 @@ pub struct FrameParams<'a, 'b> {
     pub ambient: f32,
 }
 
-const SHADOW_MAP_SIZE: u32 = 2048;
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+/// Maximum length of a shadow ray in blocks, mirrored into `uniforms.sun_dir.w`.
+const SUN_TRACE_DISTANCE: f32 = 40.0;
 
 struct MeshBuffers {
     vertices: wgpu::Buffer,
@@ -328,12 +480,17 @@ pub struct Renderer {
     water_pipeline: wgpu::RenderPipeline,
     water_time_buffer: wgpu::Buffer,
     water_time_bg: wgpu::BindGroup,
-    shadow_view: wgpu::TextureView,
-    shadow_uniform: wgpu::Buffer,
-    shadow_bg: wgpu::BindGroup,
-    shadow_pipeline: wgpu::RenderPipeline,
+    ssr_bgl: wgpu::BindGroupLayout,
+    ssr_bg: wgpu::BindGroup,
+    depth_texture: wgpu::Texture,
+    reflection_texture: wgpu::Texture,
+    world_bgl: wgpu::BindGroupLayout,
+    world_texture: wgpu::Texture,
+    world_view: wgpu::TextureView,
+    world_bg: wgpu::BindGroup,
+    world_origin: [i32; 3],
+    world_size: [u32; 3],
     shadows_enabled: bool,
-    shadow_extent: f32,
     started: Instant,
     highlight_pipeline: wgpu::RenderPipeline,
     highlight_camera_bg: wgpu::BindGroup,
@@ -385,6 +542,7 @@ impl Renderer {
             wgpu::PresentMode::AutoNoVsync
         };
         config.desired_maximum_frame_latency = 2;
+        config.usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
         surface.configure(&device, &config);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -475,67 +633,50 @@ impl Renderer {
                     binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D3,
                         multisampled: false,
                     },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                    count: None,
-                },
             ],
         });
-        let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("lympha-shadow-map"),
+        // The opacity window starts as a single empty voxel; the client grows it to
+        // cover the play area via ensure_world_window.
+        let world_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lympha-world-opacity"),
             size: wgpu::Extent3d {
-                width: SHADOW_MAP_SIZE,
-                height: SHADOW_MAP_SIZE,
+                width: 1,
+                height: 1,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
             sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth24Plus,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::R8Uint,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let shadow_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("lympha-shadow-sampler"),
-            compare: Some(wgpu::CompareFunction::Less),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        let shadow_uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lympha-shadow-uniform"),
-            size: 64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("lympha-shadow-uniform-bgl"),
+        let world_view = world_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let world_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lympha-world-bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: std::num::NonZeroU64::new(64),
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Uint,
+                    view_dimension: wgpu::TextureViewDimension::D3,
+                    multisampled: false,
                 },
                 count: None,
             }],
         });
-        let shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("lympha-shadow-uniform-bg"),
-            layout: &shadow_bgl,
+        let world_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lympha-world-bg"),
+            layout: &world_bgl,
             entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: shadow_uniform.as_entire_binding(),
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&world_view),
             }],
         });
         let terrain_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -556,11 +697,7 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&shadow_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                    resource: wgpu::BindingResource::TextureView(&world_view),
                 },
             ],
         });
@@ -630,7 +767,7 @@ impl Renderer {
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth24Plus,
+                format: DEPTH_FORMAT,
                 depth_write_enabled: Some(true),
                 depth_compare: Some(wgpu::CompareFunction::Less),
                 stencil: Default::default(),
@@ -734,7 +871,7 @@ impl Renderer {
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth24Plus,
+                format: DEPTH_FORMAT,
                 depth_write_enabled: Some(false),
                 depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: Default::default(),
@@ -745,60 +882,6 @@ impl Renderer {
             cache: None,
         });
 
-        let shadow_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("lympha-shadow"),
-            source: wgpu::ShaderSource::Wgsl(
-                r#"
-                @group(0) @binding(0) var<uniform> light_view_proj: mat4x4<f32>;
-                @vertex
-                fn vs_main(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
-                    return light_view_proj * vec4<f32>(position, 1.0);
-                }
-                "#
-                .into(),
-            ),
-        });
-        let shadow_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("lympha-shadow-pl"),
-                bind_group_layouts: &[Some(&shadow_bgl)],
-                immediate_size: 0,
-            });
-        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("lympha-shadow-pipeline"),
-            layout: Some(&shadow_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shadow_module,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<BlockVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[wgpu::VertexAttribute {
-                        offset: 0,
-                        shader_location: 0,
-                        format: wgpu::VertexFormat::Float32x3,
-                    }],
-                })],
-            },
-            fragment: None,
-            primitive: wgpu::PrimitiveState {
-                cull_mode: Some(wgpu::Face::Front),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth24Plus,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        let depth_view = create_depth_view(&device, config.width, config.height);
         let water_time_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lympha-water-time"),
             size: 16,
@@ -826,13 +909,68 @@ impl Renderer {
                 resource: water_time_buffer.as_entire_binding(),
             }],
         });
+        let (depth_texture, depth_view) = create_depth_target(&device, config.width, config.height);
+        let reflection_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lympha-reflection"),
+            size: wgpu::Extent3d {
+                width: config.width.max(1),
+                height: config.height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: config.format.into(),
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let ssr_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lympha-ssr-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let ssr_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lympha-ssr-bg"),
+            layout: &ssr_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&reflection_texture
+                        .create_view(&wgpu::TextureViewDescriptor::default())),
+                },
+            ],
+        });
         let water_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("lympha-water"),
             source: wgpu::ShaderSource::Wgsl(WATER_SHADER.into()),
         });
         let water_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("lympha-water-pl"),
-            bind_group_layouts: &[Some(&bind_group_layout), Some(&water_time_bgl)],
+            bind_group_layouts: &[Some(&bind_group_layout), Some(&water_time_bgl), Some(&ssr_bgl)],
             immediate_size: 0,
         });
         let water_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -899,8 +1037,9 @@ impl Renderer {
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth24Plus,
-                depth_write_enabled: Some(true),
+                format: DEPTH_FORMAT,
+                // Read-only: the pass samples scene depth for SSR while drawing.
+                depth_write_enabled: Some(false),
                 depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
@@ -932,12 +1071,17 @@ impl Renderer {
             water_pipeline,
             water_time_buffer,
             water_time_bg,
-            shadow_view,
-            shadow_uniform,
-            shadow_bg,
-            shadow_pipeline,
+            ssr_bgl,
+            ssr_bg,
+            depth_texture,
+            reflection_texture,
+            world_bgl,
+            world_texture,
+            world_view,
+            world_bg,
+            world_origin: [0, 0, 0],
+            world_size: [1, 1, 1],
             shadows_enabled: true,
-            shadow_extent: 300.0,
             started: Instant::now(),
             highlight_pipeline,
             highlight_camera_bg,
@@ -957,7 +1101,41 @@ impl Renderer {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
-        self.depth_view = create_depth_view(&self.device, width, height);
+        let (depth_texture, depth_view) =
+            create_depth_target(&self.device, width, height);
+        let reflection_texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lympha-reflection"),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format.into(),
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let reflection_view =
+            reflection_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.ssr_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lympha-ssr-bg"),
+            layout: &self.ssr_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&reflection_view),
+                },
+            ],
+        });
+        self.depth_texture = depth_texture;
+        self.depth_view = depth_view;
+        self.reflection_texture = reflection_texture;
     }
 
     pub fn set_shadows(&mut self, enabled: bool) {
@@ -967,8 +1145,129 @@ impl Renderer {
         self.shadows_enabled = enabled;
     }
 
-    pub fn set_shadow_extent(&mut self, extent: f32) {
-        self.shadow_extent = extent.max(64.0);
+    /// Current voxel opacity window, `[x, y, z]` block origin and `[sx, sy, sz]` extent.
+    pub fn world_window(&self) -> ([i32; 3], [u32; 3]) {
+        (self.world_origin, self.world_size)
+    }
+
+    /// (Re)create the voxel opacity window. Coordinates must be multiples of 16 on
+    /// the horizontal axes so chunk-column uploads line up. Returns true when the
+    /// window was rebuilt (the caller must re-upload every column inside it).
+    pub fn ensure_world_window(&mut self, origin: [i32; 3], size: [u32; 3]) -> bool {
+        if self.world_origin == origin && self.world_size == size {
+            return false;
+        }
+        let size = [
+            size[0].max(1),
+            size[1].max(1),
+            size[2].max(1),
+        ];
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lympha-world-opacity"),
+            size: wgpu::Extent3d {
+                width: size[0],
+                height: size[1],
+                depth_or_array_layers: size[2],
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::R8Uint,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.world_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lympha-world-bg"),
+            layout: &self.world_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&view),
+            }],
+        });
+        self.world_texture = texture;
+        self.world_view = view;
+        self.world_origin = origin;
+        self.world_size = size;
+        true
+    }
+
+    /// Upload a compact `size[0] * size[1] * size[2]` opacity block (x fastest,
+    /// then y, then z) into the world window at `origin`. Rows are padded to the
+    /// wgpu-required 256 byte alignment; out-of-window parts are clipped.
+    pub fn write_voxels(&mut self, origin: [i32; 3], size: [u32; 3], compact: &[u8]) {
+        let required = size[0] as usize * size[1] as usize * size[2] as usize;
+        if compact.len() < required {
+            tracing::warn!(
+                ?origin,
+                ?size,
+                len = compact.len(),
+                required,
+                "write_voxels: compact buffer too small"
+            );
+            return;
+        }
+        let (wo, ws) = (self.world_origin, self.world_size);
+        let lo = [
+            (origin[0] - wo[0]).max(0),
+            (origin[1] - wo[1]).max(0),
+            (origin[2] - wo[2]).max(0),
+        ];
+        let hi_x = ((origin[0] - wo[0]) + size[0] as i32).min(ws[0] as i32);
+        let hi_y = ((origin[1] - wo[1]) + size[1] as i32).min(ws[1] as i32);
+        let hi_z = ((origin[2] - wo[2]) + size[2] as i32).min(ws[2] as i32);
+        if hi_x <= lo[0] || hi_y <= lo[1] || hi_z <= lo[2] {
+            return;
+        }
+        let hi = [hi_x, hi_y, hi_z];
+        let width = (hi[0] - lo[0]) as u32;
+        let height = (hi[1] - lo[1]) as u32;
+        let depth = (hi[2] - lo[2]) as u32;
+        let bytes_per_row = round_up_256(width);
+        let mut padded = vec![0u8; (bytes_per_row * height * depth) as usize];
+        // `compact` is relative to `origin`, while `lo`/`hi` are relative to the
+        // window; convert the clip bounds into region-local coordinates.
+        let rel = [
+            lo[0] - (origin[0] - wo[0]),
+            lo[1] - (origin[1] - wo[1]),
+            lo[2] - (origin[2] - wo[2]),
+        ];
+        for z in 0..depth as usize {
+            for y in 0..height as usize {
+                let sy = rel[1] as usize + y;
+                let sz = rel[2] as usize + z;
+                for x in 0..width as usize {
+                    let sx = rel[0] as usize + x;
+                    let src = sx + size[0] as usize * (sy + size[1] as usize * sz);
+                    let dst = x + bytes_per_row as usize * (y + height as usize * z);
+                    padded[dst] = compact[src];
+                }
+            }
+        }
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.world_texture,
+                mip_level: 0,
+                // `lo` is already window-relative, which is the texture's own space.
+                origin: wgpu::Origin3d {
+                    x: lo[0] as u32,
+                    y: lo[1] as u32,
+                    z: lo[2] as u32,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &padded,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: depth,
+            },
+        );
     }
 
     pub fn set_vsync(&mut self, vsync: bool) {
@@ -1075,21 +1374,6 @@ impl Renderer {
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
         let view_proj = camera.view_proj(aspect);
 
-        let snap = 4.0;
-        let target = Vec3::new(
-            (camera.position.x / snap).floor() * snap,
-            (camera.position.y / snap).floor() * snap,
-            (camera.position.z / snap).floor() * snap,
-        );
-        let extent = self.shadow_extent.max(64.0);
-        let sun = glam::Vec3::from(frame_params.sun_dir).normalize_or_zero();
-        let light_eye = target - sun * 260.0;
-        let light_view = glam::camera::rh::view::look_to_mat4(light_eye, sun, glam::Vec3::Y);
-        let light_proj = glam::camera::rh::proj::directx::orthographic(
-            -extent, extent, -extent, extent, 1.0, 640.0,
-        );
-        let light_view_proj = light_proj * light_view;
-
         let uniforms = FrameUniforms {
             view_proj: view_proj.to_cols_array_2d(),
             camera: [
@@ -1098,7 +1382,12 @@ impl Renderer {
                 camera.position.z,
                 camera.zfar,
             ],
-            light_view_proj: light_view_proj.to_cols_array_2d(),
+            sun_dir: [
+                frame_params.sun_dir[0],
+                frame_params.sun_dir[1],
+                frame_params.sun_dir[2],
+                SUN_TRACE_DISTANCE,
+            ],
             params: [
                 if self.shadows_enabled { 1.0 } else { 0.0 },
                 frame_params.light_intensity,
@@ -1111,16 +1400,16 @@ impl Renderer {
                 frame_params.sky[2],
                 1.0,
             ],
+            world_origin: [
+                self.world_origin[0] as f32,
+                self.world_origin[1] as f32,
+                self.world_origin[2] as f32,
+                0.0,
+            ],
         };
         self.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-        self.queue.write_buffer(
-            &self.shadow_uniform,
-            0,
-            bytemuck::bytes_of(&light_view_proj.to_cols_array_2d()),
-        );
         let frustum = Frustum::from_view_proj(&view_proj);
-        let light_frustum = Frustum::from_view_proj(&light_view_proj);
         if let Some(origin) = highlight {
             self.queue.write_buffer(
                 &self.highlight_offset_buffer,
@@ -1139,47 +1428,6 @@ impl Renderer {
             });
         let mut drawn = 0usize;
         let mut transparent_visible: Vec<(f32, &SectionBuffers)> = Vec::new();
-        {
-            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("lympha-shadow-pass"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.shadow_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            let mut pass = pass.forget_lifetime();
-            pass.set_pipeline(&self.shadow_pipeline);
-            pass.set_bind_group(0, &self.shadow_bg, &[]);
-            for (pos, buffers) in self.store.sections.iter() {
-                let Some(opaque) = &buffers.opaque else {
-                    continue;
-                };
-                if opaque.index_count == 0 {
-                    continue;
-                }
-                let block_origin = pos.block_origin();
-                let min = Vec3::new(
-                    block_origin.x as f32,
-                    block_origin.y as f32,
-                    block_origin.z as f32,
-                );
-                let max = min + Vec3::splat(SECTION_SIZE as f32);
-                if !light_frustum.contains_aabb(min, max) {
-                    continue;
-                }
-                pass.set_vertex_buffer(0, opaque.vertices.slice(..));
-                pass.set_index_buffer(opaque.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..opaque.index_count, 0, 0..1);
-            }
-        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("lympha-terrain-pass"),
@@ -1256,6 +1504,27 @@ impl Renderer {
             }
         }
         transparent_visible.sort_by(|a, b| b.0.total_cmp(&a.0));
+        // Snapshot the opaque scene so the water pass can ray-march its own depth
+        // buffer and sample real reflected colors.
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &surface_frame.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.reflection_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: self.config.width.max(1),
+                height: self.config.height.max(1),
+                depth_or_array_layers: 1,
+            },
+        );
         {
             let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("lympha-water-pass"),
@@ -1270,10 +1539,9 @@ impl Renderer {
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
+                    // depth_ops: None marks the attachment read-only, which lets
+                    // SSR sample the scene depth within the same pass.
+                    depth_ops: None,
                     stencil_ops: None,
                 }),
                 timestamp_writes: None,
@@ -1284,6 +1552,7 @@ impl Renderer {
             pass.set_pipeline(&self.water_pipeline);
             pass.set_bind_group(0, &self.terrain_bind_group, &[]);
             pass.set_bind_group(1, &self.water_time_bg, &[]);
+            pass.set_bind_group(2, &self.ssr_bg, &[]);
             for (_, buffers) in &transparent_visible {
                 if let Some(transparent) = &buffers.transparent {
                     pass.set_vertex_buffer(0, transparent.vertices.slice(..));
@@ -1335,7 +1604,12 @@ impl Renderer {
     }
 }
 
-fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+/// Depth32Float so the water pass can sample the scene depth for SSR.
+fn create_depth_target(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("lympha-depth"),
         size: wgpu::Extent3d {
@@ -1346,9 +1620,14 @@ fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Te
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Depth24Plus,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format: DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
-    texture.create_view(&wgpu::TextureViewDescriptor::default())
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
+
+fn round_up_256(v: u32) -> u32 {
+    v.div_ceil(256) * 256
 }

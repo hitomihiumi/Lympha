@@ -244,10 +244,15 @@ impl Client {
                 }
                 ServerMessage::ChunkData { pos, blocks } => {
                     self.render_world.set_column(pos, blocks);
+                    self.render_world.rt_on_column_loaded(pos);
                 }
                 ServerMessage::BlockUpdate { pos, block } => {
                     tracing::info!(x = pos.x, y = pos.y, z = pos.z, block, "block update applied");
                     self.render_world.set_block(pos, block);
+                    if let Some(renderer) = &mut self.renderer {
+                        let opaque = self.render_world.is_opaque_voxel(pos) as u8;
+                        renderer.write_voxels([pos.x, pos.y, pos.z], [1, 1, 1], &[opaque]);
+                    }
                 }
                 ServerMessage::TimeOfDay { fraction } => {
                     self.day_fraction = fraction;
@@ -385,8 +390,9 @@ impl Client {
 
     fn stream_chunks(&mut self) {
         if let Some(renderer) = &mut self.renderer {
-            renderer.set_shadow_extent(self.settings.render_distance as f32 * 16.0 + 96.0);
             renderer.set_shadows(self.settings.shadows);
+            let radius = self.settings.render_distance;
+            self.render_world.rt_update(&self.camera, radius, renderer);
         }
         self.render_world.request_missing_chunks(
             &self.camera,
