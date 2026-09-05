@@ -86,6 +86,24 @@ fn main() -> Result<()> {
         "mods loaded"
     );
 
+    let atlas_path = resolve(&root, "assets/textures/atlas.png");
+    let atlas_rgba = match std::fs::read(&atlas_path) {
+        Ok(bytes) => match lympha_render::atlas::decode_atlas_png(&bytes) {
+            Some(data) => {
+                tracing::info!(path = %atlas_path.display(), "texture atlas loaded");
+                Some(data)
+            }
+            None => {
+                tracing::warn!(
+                    path = %atlas_path.display(),
+                    "atlas is not a usable 64x64 PNG, using procedural fallback"
+                );
+                None
+            }
+        },
+        Err(_) => None,
+    };
+
     let (to_server, from_client) = bounded::<ClientMessage>(1024);
     let (to_client, from_server) = bounded::<ServerMessage>(4096);
 
@@ -114,6 +132,7 @@ fn main() -> Result<()> {
         config,
         Arc::clone(&registry),
         loc,
+        atlas_rgba,
         to_server.clone(),
         from_server,
     );

@@ -159,6 +159,24 @@ fn put_tile_transparent(
     }
 }
 
+/// Decode an atlas PNG. Only the exact atlas dimensions are accepted so the
+/// fixed UV math in the mesher stays valid; returns RGBA8 bytes.
+pub fn decode_atlas_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let decoded = reader.decode().ok()?;
+    if decoded.width() != ATLAS_PX || decoded.height() != ATLAS_PX {
+        tracing::warn!(
+            got = ?(decoded.width(), decoded.height()),
+            expected = ?(ATLAS_PX, ATLAS_PX),
+            "atlas image has the wrong size"
+        );
+        return None;
+    }
+    Some(decoded.to_rgba8().into_raw())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,5 +198,18 @@ mod tests {
             * 4
             + (TILE_TALL_GRASS / ATLAS_TILES) * TILE_PX * ATLAS_PX * 4) as usize;
         assert_eq!(atlas[tall_grass_origin + 3], 0, "cutout tile has holes");
+    }
+
+    #[test]
+    fn atlas_png_round_trip() {
+        let original = placeholder_atlas();
+        let mut png = Vec::new();
+        image::RgbaImage::from_raw(ATLAS_PX, ATLAS_PX, original.clone())
+            .expect("atlas fits")
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("png encode");
+        let decoded = decode_atlas_png(&png).expect("atlas png decodes");
+        assert_eq!(decoded, original);
+        assert!(decode_atlas_png(b"not a png").is_none());
     }
 }

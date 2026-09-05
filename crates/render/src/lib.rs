@@ -550,6 +550,7 @@ impl Renderer {
         width: u32,
         height: u32,
         vsync: bool,
+        atlas_rgba: Option<Vec<u8>>,
     ) -> Result<Self, RenderError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
@@ -607,7 +608,10 @@ impl Renderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let atlas_data = atlas::placeholder_atlas();
+        let atlas_data = atlas_rgba.unwrap_or_else(|| {
+            tracing::info!("no atlas image supplied, using procedural placeholder");
+            atlas::placeholder_atlas()
+        });
         queue.write_texture(
             atlas_texture.as_image_copy(),
             &atlas_data,

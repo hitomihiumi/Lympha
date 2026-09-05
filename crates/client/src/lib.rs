@@ -122,6 +122,7 @@ pub struct Client {
     auto_close: Option<Instant>,
     auto_dig_at_ms: Option<u64>,
     auto_dig_done: bool,
+    atlas_rgba: Option<Vec<u8>>,
 }
 
 impl Client {
@@ -129,13 +130,15 @@ impl Client {
         config: EngineConfig,
         registry: std::sync::Arc<BlockRegistry>,
         loc: Arc<Localization>,
+        atlas_rgba: Option<Vec<u8>>,
         to_server: Sender<ClientMessage>,
         from_server: Receiver<ServerMessage>,
     ) -> Result<()> {
         let event_loop =
             EventLoop::builder().build().context("failed to create event loop")?;
         event_loop.set_control_flow(ControlFlow::Poll);
-        let mut client = Client::new(config, registry, loc, to_server, from_server);
+        let mut client =
+            Client::new(config, registry, loc, atlas_rgba, to_server, from_server);
         event_loop
             .run_app(&mut client)
             .context("event loop terminated with error")?;
@@ -146,6 +149,7 @@ impl Client {
         config: EngineConfig,
         registry: std::sync::Arc<BlockRegistry>,
         loc: Arc<Localization>,
+        atlas_rgba: Option<Vec<u8>>,
         to_server: Sender<ClientMessage>,
         from_server: Receiver<ServerMessage>,
     ) -> Self {
@@ -229,6 +233,7 @@ impl Client {
             auto_close,
             auto_dig_at_ms,
             auto_dig_done: false,
+            atlas_rgba,
         }
     }
 
@@ -702,6 +707,7 @@ impl ApplicationHandler for Client {
             window.inner_size().width,
             window.inner_size().height,
             self.settings.vsync,
+            self.atlas_rgba.clone(),
         )
         .expect("failed to initialize renderer");
         let ui_layer = UiLayer::new(&renderer.device, renderer.surface_format());
