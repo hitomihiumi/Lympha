@@ -918,6 +918,12 @@ impl ApplicationHandler for Client {
                     .current_hit
                     .map(|hit| [hit.block.x as f32, hit.block.y as f32, hit.block.z as f32]);
                 let daylight = lympha_world::daylight::compute(self.day_fraction);
+                let eye_block = BlockPos::new(
+                    self.camera.position.x.floor() as i32,
+                    self.camera.position.y.floor() as i32,
+                    self.camera.position.z.floor() as i32,
+                );
+                let underwater = self.render_world.block_at(eye_block) == self.water_id;
                 let frame = lympha_render::FrameParams {
                     camera: &self.camera,
                     ui: Some(ui_frame),
@@ -930,6 +936,7 @@ impl ApplicationHandler for Client {
                     ],
                     light_intensity: daylight.intensity,
                     ambient: daylight.ambient,
+                    underwater,
                 };
                 if let Err(error) = renderer.render(frame) {
                     tracing::error!(%error, "render failed");

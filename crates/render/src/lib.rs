@@ -43,7 +43,7 @@ struct Uniforms {
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var atlas: texture_2d<f32>;
 @group(0) @binding(2) var atlas_sampler: sampler;
-@group(0) @binding(3) var world_tex: texture_3d<u32>;
+@group(1) @binding(0) var world_tex: texture_3d<u32>;
 
 // Not fully black, so an unlit cave stays readable instead of turning into a void.
 const CAVE_FLOOR: f32 = 0.045;
@@ -168,11 +168,23 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let held = clamp(1.15 - distance / 15.0, 0.0, 1.0) * 0.9;
     let light = max(surface_light(input.sky_light, input.block_light, input.shade, sun_visibility), held);
     let lit = mix(clamp(light * input.ao, CAVE_FLOOR, 1.25), 1.25, clamp(input.emissive, 0.0, 1.0));
-    let fog_start = uniforms.camera.w * 0.82;
-    let fog = smoothstep(fog_start, uniforms.camera.w * 0.98, distance);
+    let underwater = uniforms.params.w > 0.5;
+    let fog_start = select(uniforms.camera.w * 0.82, 2.0, underwater);
+    let fog_end = select(uniforms.camera.w * 0.98, 26.0, underwater);
+    let fog = smoothstep(fog_start, fog_end, distance);
     let sky = uniforms.sky.rgb;
+    // Submerged vision: everything fades into deep blue-green within a few blocks.
+    let fog_color = select(
+        sky,
+        mix(
+            vec3<f32>(0.012, 0.05, 0.09),
+            vec3<f32>(0.05, 0.26, 0.4),
+            uniforms.params.y,
+        ),
+        underwater,
+    );
     let shaded = color.rgb * lit;
-    return vec4<f32>(mix(shaded, sky, fog), 1.0);
+    return vec4<f32>(mix(shaded, fog_color, fog), 1.0);
 }
 "#;
 
@@ -189,10 +201,10 @@ struct Uniforms {
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
 @group(0) @binding(1) var atlas: texture_2d<f32>;
 @group(0) @binding(2) var atlas_sampler: sampler;
-@group(0) @binding(3) var world_tex: texture_3d<u32>;
-@group(1) @binding(0) var<uniform> time: vec4<f32>;
-@group(2) @binding(0) var scene_depth: texture_2d<f32>;
-@group(2) @binding(1) var scene_color: texture_2d<f32>;
+@group(1) @binding(0) var world_tex: texture_3d<u32>;
+@group(2) @binding(0) var<uniform> time: vec4<f32>;
+@group(3) @binding(0) var scene_depth: texture_2d<f32>;
+@group(3) @binding(1) var scene_color: texture_2d<f32>;
 
 const CAVE_FLOOR: f32 = 0.045;
 
@@ -358,8 +370,6 @@ fn ssr_color(world_pos: vec3<f32>, sky: vec3<f32>) -> vec3<f32> {
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let color = textureSample(atlas, atlas_sampler, input.uv);
     let distance = distance(input.world_position, uniforms.camera.xyz);
-    let fog_start = uniforms.camera.w * 0.82;
-    let fog = smoothstep(fog_start, uniforms.camera.w * 0.98, distance);
     let sky = uniforms.sky.rgb;
     let near = distance < 110.0;
     let traced = select(
@@ -382,7 +392,20 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         distance > uniforms.camera.w * 0.82,
     );
     let combined = mix(shaded, reflection, clamp(fresnel * 1.6, 0.0, 0.85));
-    return vec4<f32>(mix(combined, sky, fog), 0.72);
+    let underwater = uniforms.params.w > 0.5;
+    let fog_start = select(uniforms.camera.w * 0.82, 2.0, underwater);
+    let fog_end = select(uniforms.camera.w * 0.98, 26.0, underwater);
+    let fog = smoothstep(fog_start, fog_end, distance);
+    let fog_color = select(
+        sky,
+        mix(
+            vec3<f32>(0.012, 0.05, 0.09),
+            vec3<f32>(0.05, 0.26, 0.4),
+            uniforms.params.y,
+        ),
+        underwater,
+    );
+    return vec4<f32>(mix(combined, fog_color, fog), 0.72);
 }
 "#;
 
@@ -443,6 +466,7 @@ pub struct FrameParams<'a, 'b> {
     pub sun_dir: [f32; 3],
     pub light_intensity: f32,
     pub ambient: f32,
+    pub underwater: bool,
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -641,20 +665,10 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Uint,
-                        view_dimension: wgpu::TextureViewDimension::D3,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
             ],
         });
-        // The opacity window starts as a single empty voxel; the client grows it to
-        // cover the play area via ensure_world_window.
+        // The voxel opacity texture lives in its own bind group so it can be
+        // swapped when the window recenters without touching the atlas group.
         let world_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("lympha-world-opacity"),
             size: wgpu::Extent3d {
@@ -673,7 +687,7 @@ impl Renderer {
         let world_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("lympha-world-bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 3,
+                binding: 0,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Uint,
@@ -687,7 +701,7 @@ impl Renderer {
             label: Some("lympha-world-bg"),
             layout: &world_bgl,
             entries: &[wgpu::BindGroupEntry {
-                binding: 3,
+                binding: 0,
                 resource: wgpu::BindingResource::TextureView(&world_view),
             }],
         });
@@ -707,16 +721,12 @@ impl Renderer {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&atlas_sampler),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&world_view),
-                },
             ],
         });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("lympha-terrain-pl"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
+            bind_group_layouts: &[Some(&bind_group_layout), Some(&world_bgl)],
             immediate_size: 0,
         });
         let terrain_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -982,7 +992,12 @@ impl Renderer {
         });
         let water_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("lympha-water-pl"),
-            bind_group_layouts: &[Some(&bind_group_layout), Some(&water_time_bgl), Some(&ssr_bgl)],
+            bind_group_layouts: &[
+                Some(&bind_group_layout),
+                Some(&world_bgl),
+                Some(&water_time_bgl),
+                Some(&ssr_bgl),
+            ],
             immediate_size: 0,
         });
         let water_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1195,7 +1210,7 @@ impl Renderer {
             label: Some("lympha-world-bg"),
             layout: &self.world_bgl,
             entries: &[wgpu::BindGroupEntry {
-                binding: 3,
+                binding: 0,
                 resource: wgpu::BindingResource::TextureView(&view),
             }],
         });
@@ -1354,7 +1369,7 @@ impl Renderer {
                 if self.shadows_enabled { 1.0 } else { 0.0 },
                 frame_params.light_intensity,
                 frame_params.ambient,
-                0.0,
+                if frame_params.underwater { 1.0 } else { 0.0 },
             ],
             sky: [
                 frame_params.sky[0],
@@ -1421,6 +1436,7 @@ impl Renderer {
             });
             pass.set_pipeline(&self.terrain_pipeline);
             pass.set_bind_group(0, &self.terrain_bind_group, &[]);
+            pass.set_bind_group(1, &self.world_bg, &[]);
             for (pos, buffers) in self.store.sections.iter() {
                 if buffers
                     .opaque
@@ -1513,8 +1529,9 @@ impl Renderer {
             let mut pass = pass.forget_lifetime();
             pass.set_pipeline(&self.water_pipeline);
             pass.set_bind_group(0, &self.terrain_bind_group, &[]);
-            pass.set_bind_group(1, &self.water_time_bg, &[]);
-            pass.set_bind_group(2, &self.ssr_bg, &[]);
+            pass.set_bind_group(1, &self.world_bg, &[]);
+            pass.set_bind_group(2, &self.water_time_bg, &[]);
+            pass.set_bind_group(3, &self.ssr_bg, &[]);
             for (_, buffers) in &transparent_visible {
                 if let Some(transparent) = &buffers.transparent {
                     pass.set_vertex_buffer(0, transparent.vertices.slice(..));
