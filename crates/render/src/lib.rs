@@ -112,7 +112,7 @@ fn trace_sun(p0: vec3<f32>, dir: vec3<f32>, max_dist: f32) -> f32 {
     let boundary = vec3<f32>(pos) + max(sgn, vec3<f32>(0.0));
     var tmax = select(vec3<f32>(1e9), (boundary - p0) / d, live);
     var t = 0.0;
-    for (var i = 0; i < 64; i = i + 1) {
+    for (var i = 0; i < 40; i = i + 1) {
         if (tmax.x < tmax.y && tmax.x < tmax.z) {
             t = tmax.x;
             pos.x = pos.x + i32(sgn.x);
@@ -145,8 +145,9 @@ fn sun_visibility(world_pos: vec3<f32>) -> f32 {
     let t1 = normalize(cross(sun, up));
     let t2 = cross(sun, t1);
     var sum = trace_sun(p0, sun, uniforms.sun_dir.w);
-    sum = sum + trace_sun(p0 + (t1 + t2) * 0.28, sun, uniforms.sun_dir.w);
-    sum = sum + trace_sun(p0 + (t2 - t1) * 0.28, sun, uniforms.sun_dir.w);
+    let soft = min(uniforms.sun_dir.w, 16.0);
+    sum = sum + trace_sun(p0 + (t1 + t2) * 0.28, sun, soft);
+    sum = sum + trace_sun(p0 + (t2 - t1) * 0.28, sun, soft);
     return sum / 3.0;
 }
 
@@ -156,9 +157,14 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     if (color.a < 0.05) {
         discard;
     }
-    let traced = select(1.0, sun_visibility(input.world_position), uniforms.params.x > 0.5);
-    let sun_visibility = mix(1.0, traced, step(0.04, uniforms.params.y));
     let distance = distance(input.world_position, uniforms.camera.xyz);
+    let near = distance < 110.0;
+    let traced = select(
+        1.0,
+        select(1.0, sun_visibility(input.world_position), near),
+        uniforms.params.x > 0.5,
+    );
+    let sun_visibility = mix(1.0, traced, step(0.04, uniforms.params.y));
     let held = clamp(1.15 - distance / 15.0, 0.0, 1.0) * 0.9;
     let light = max(surface_light(input.sky_light, input.block_light, input.shade, sun_visibility), held);
     let lit = mix(clamp(light * input.ao, CAVE_FLOOR, 1.25), 1.25, clamp(input.emissive, 0.0, 1.0));
@@ -249,7 +255,7 @@ fn trace_sun(p0: vec3<f32>, dir: vec3<f32>, max_dist: f32) -> f32 {
     let boundary = vec3<f32>(pos) + max(sgn, vec3<f32>(0.0));
     var tmax = select(vec3<f32>(1e9), (boundary - p0) / d, live);
     var t = 0.0;
-    for (var i = 0; i < 64; i = i + 1) {
+    for (var i = 0; i < 40; i = i + 1) {
         if (tmax.x < tmax.y && tmax.x < tmax.z) {
             t = tmax.x;
             pos.x = pos.x + i32(sgn.x);
@@ -281,8 +287,9 @@ fn sun_visibility(world_pos: vec3<f32>) -> f32 {
     let t1 = normalize(cross(sun, up));
     let t2 = cross(sun, t1);
     var sum = trace_sun(p0, sun, uniforms.sun_dir.w);
-    sum = sum + trace_sun(p0 + (t1 + t2) * 0.28, sun, uniforms.sun_dir.w);
-    sum = sum + trace_sun(p0 + (t2 - t1) * 0.28, sun, uniforms.sun_dir.w);
+    let soft = min(uniforms.sun_dir.w, 16.0);
+    sum = sum + trace_sun(p0 + (t1 + t2) * 0.28, sun, soft);
+    sum = sum + trace_sun(p0 + (t2 - t1) * 0.28, sun, soft);
     return sum / 3.0;
 }
 
@@ -354,7 +361,12 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let fog_start = uniforms.camera.w * 0.82;
     let fog = smoothstep(fog_start, uniforms.camera.w * 0.98, distance);
     let sky = uniforms.sky.rgb;
-    let traced = select(1.0, sun_visibility(input.world_position), uniforms.params.x > 0.5);
+    let near = distance < 110.0;
+    let traced = select(
+        1.0,
+        select(1.0, sun_visibility(input.world_position), near),
+        uniforms.params.x > 0.5,
+    );
     let sun_visibility = mix(1.0, traced, step(0.04, uniforms.params.y));
     let held = clamp(1.15 - distance / 15.0, 0.0, 1.0) * 0.9;
     let light = max(surface_light(input.sky_light, input.block_light, input.shade, sun_visibility), held);
@@ -436,7 +448,7 @@ pub struct FrameParams<'a, 'b> {
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// Maximum length of a shadow ray in blocks, mirrored into `uniforms.sun_dir.w`.
-const SUN_TRACE_DISTANCE: f32 = 40.0;
+const SUN_TRACE_DISTANCE: f32 = 32.0;
 
 struct MeshBuffers {
     vertices: wgpu::Buffer,
@@ -1164,10 +1176,12 @@ impl Renderer {
         ];
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("lympha-world-opacity"),
+            // Texture axes are (width=X, height=Z, depth=Y) to match how the
+            // shaders index it: texel (x, z, y) - world_origin.
             size: wgpu::Extent3d {
                 width: size[0],
-                height: size[1],
-                depth_or_array_layers: size[2],
+                height: size[2],
+                depth_or_array_layers: size[1],
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -1196,77 +1210,25 @@ impl Renderer {
     /// then y, then z) into the world window at `origin`. Rows are padded to the
     /// wgpu-required 256 byte alignment; out-of-window parts are clipped.
     pub fn write_voxels(&mut self, origin: [i32; 3], size: [u32; 3], compact: &[u8]) {
-        let required = size[0] as usize * size[1] as usize * size[2] as usize;
-        if compact.len() < required {
-            tracing::warn!(
-                ?origin,
-                ?size,
-                len = compact.len(),
-                required,
-                "write_voxels: compact buffer too small"
-            );
+        let Some((tex_origin, tex_size, bytes_per_row, padded)) =
+            pack_voxel_region(origin, size, self.world_origin, self.world_size, compact)
+        else {
             return;
-        }
-        let (wo, ws) = (self.world_origin, self.world_size);
-        let lo = [
-            (origin[0] - wo[0]).max(0),
-            (origin[1] - wo[1]).max(0),
-            (origin[2] - wo[2]).max(0),
-        ];
-        let hi_x = ((origin[0] - wo[0]) + size[0] as i32).min(ws[0] as i32);
-        let hi_y = ((origin[1] - wo[1]) + size[1] as i32).min(ws[1] as i32);
-        let hi_z = ((origin[2] - wo[2]) + size[2] as i32).min(ws[2] as i32);
-        if hi_x <= lo[0] || hi_y <= lo[1] || hi_z <= lo[2] {
-            return;
-        }
-        let hi = [hi_x, hi_y, hi_z];
-        let width = (hi[0] - lo[0]) as u32;
-        let height = (hi[1] - lo[1]) as u32;
-        let depth = (hi[2] - lo[2]) as u32;
-        let bytes_per_row = round_up_256(width);
-        let mut padded = vec![0u8; (bytes_per_row * height * depth) as usize];
-        // `compact` is relative to `origin`, while `lo`/`hi` are relative to the
-        // window; convert the clip bounds into region-local coordinates.
-        let rel = [
-            lo[0] - (origin[0] - wo[0]),
-            lo[1] - (origin[1] - wo[1]),
-            lo[2] - (origin[2] - wo[2]),
-        ];
-        for z in 0..depth as usize {
-            for y in 0..height as usize {
-                let sy = rel[1] as usize + y;
-                let sz = rel[2] as usize + z;
-                for x in 0..width as usize {
-                    let sx = rel[0] as usize + x;
-                    let src = sx + size[0] as usize * (sy + size[1] as usize * sz);
-                    let dst = x + bytes_per_row as usize * (y + height as usize * z);
-                    padded[dst] = compact[src];
-                }
-            }
-        }
+        };
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.world_texture,
                 mip_level: 0,
-                // `lo` is already window-relative, which is the texture's own space.
-                origin: wgpu::Origin3d {
-                    x: lo[0] as u32,
-                    y: lo[1] as u32,
-                    z: lo[2] as u32,
-                },
+                origin: tex_origin,
                 aspect: wgpu::TextureAspect::All,
             },
             &padded,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(bytes_per_row),
-                rows_per_image: Some(height),
+                rows_per_image: Some(tex_size.height),
             },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: depth,
-            },
+            tex_size,
         );
     }
 
@@ -1604,9 +1566,75 @@ impl Renderer {
     }
 }
 
+/// Pack a compact voxel region (x fastest, then y, then z, relative to
+/// `origin`) into the padded buffer layout of the world opacity texture.
+/// The texture axes are (width=X, height=Z, depth=Y); buffer rows run along X
+/// with Z rows per Y layer, each row padded to the 256 byte wgpu alignment.
+/// Returns the texture-space origin, region extent, byte stride and padded
+/// buffer, or `None` when the region lies fully outside the window.
+fn pack_voxel_region(
+    origin: [i32; 3],
+    size: [u32; 3],
+    window_origin: [i32; 3],
+    window_size: [u32; 3],
+    compact: &[u8],
+) -> Option<(wgpu::Origin3d, wgpu::Extent3d, u32, Vec<u8>)> {
+    let wo = window_origin;
+    let ws = window_size;
+    let lo = [
+        (origin[0] - wo[0]).max(0),
+        (origin[1] - wo[1]).max(0),
+        (origin[2] - wo[2]).max(0),
+    ];
+    let hi_x = ((origin[0] - wo[0]) + size[0] as i32).min(ws[0] as i32);
+    let hi_y = ((origin[1] - wo[1]) + size[1] as i32).min(ws[1] as i32);
+    let hi_z = ((origin[2] - wo[2]) + size[2] as i32).min(ws[2] as i32);
+    if hi_x <= lo[0] || hi_y <= lo[1] || hi_z <= lo[2] {
+        return None;
+    }
+    let ext = [
+        (hi_x - lo[0]) as usize,
+        (hi_y - lo[1]) as usize,
+        (hi_z - lo[2]) as usize,
+    ];
+    let bytes_per_row = round_up_256(ext[0] as u32) as usize;
+    let mut padded = vec![0u8; bytes_per_row * ext[2] * ext[1]];
+    // Clip bounds in region-local coordinates: `lo` is window-relative while
+    // `compact` is relative to `origin`.
+    let rel = [
+        lo[0] - (origin[0] - wo[0]),
+        lo[1] - (origin[1] - wo[1]),
+        lo[2] - (origin[2] - wo[2]),
+    ];
+    for y in 0..ext[1] {
+        for z in 0..ext[2] {
+            let sy = rel[1] as usize + y;
+            let sz = rel[2] as usize + z;
+            for x in 0..ext[0] {
+                let sx = rel[0] as usize + x;
+                let src = sx + size[0] as usize * (sy + size[1] as usize * sz);
+                let dst = x + bytes_per_row * (z + ext[2] * y);
+                padded[dst] = compact[src];
+            }
+        }
+    }
+    Some((
+        wgpu::Origin3d {
+            x: lo[0] as u32,
+            y: lo[2] as u32,
+            z: lo[1] as u32,
+        },
+        wgpu::Extent3d {
+            width: ext[0] as u32,
+            height: ext[2] as u32,
+            depth_or_array_layers: ext[1] as u32,
+        },
+        bytes_per_row as u32,
+        padded,
+    ))
+}
 /// Depth32Float so the water pass can sample the scene depth for SSR.
-fn create_depth_target(
-    device: &wgpu::Device,
+fn create_depth_target(    device: &wgpu::Device,
     width: u32,
     height: u32,
 ) -> (wgpu::Texture, wgpu::TextureView) {
@@ -1630,4 +1658,61 @@ fn create_depth_target(
 
 fn round_up_256(v: u32) -> u32 {
     v.div_ceil(256) * 256
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voxel_region_lands_on_texture_xyz_axes() {
+        // Window 8x8x8 at origin 0; a 2x3x4 region at (1, 2, 3) filled with a
+        // unique byte per voxel. Texture axes are (X, Z, Y).
+        let size = [2u32, 3, 4];
+        let mut compact = vec![0u8; 2 * 3 * 4];
+        for (i, byte) in compact.iter_mut().enumerate() {
+            *byte = i as u8 + 1;
+        }
+        let (origin, extent, stride, padded) =
+            pack_voxel_region([1, 2, 3], size, [0, 0, 0], [8, 8, 8], &compact).unwrap();
+        assert_eq!((origin.x, origin.y, origin.z), (1, 3, 2), "texture axes (X, Z, Y)");
+        assert_eq!(extent.width, 2);
+        assert_eq!(extent.height, 4, "texture height axis is world Z");
+        assert_eq!(extent.depth_or_array_layers, 3, "texture depth axis is world Y");
+        assert_eq!(stride, 256, "rows padded to the wgpu alignment");
+        assert_eq!(padded.len(), 256 * 4 * 3);
+
+        // The buffer is region-local: compact index (x + 2*(y + 3*z)) lands at
+        // padded[x + 256*(z + 4*y)] while the texture origin places it at
+        // texel (1+x, 3+z, 2+y).
+        for y in 0..3usize {
+            for z in 0..4usize {
+                for x in 0..2usize {
+                    let src = x + 2 * (y + 3 * z);
+                    let dst = x + 256 * (z + 4 * y);
+                    assert_eq!(padded[dst], compact[src], "voxel ({x},{y},{z})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn voxel_region_outside_window_is_skipped() {
+        let compact = [7u8];
+        assert!(pack_voxel_region([100, 0, 0], [1, 1, 1], [0, 0, 0], [8, 8, 8], &compact).is_none());
+        assert!(pack_voxel_region([-5, 0, 0], [1, 1, 1], [0, 0, 0], [8, 8, 8], &compact).is_none());
+    }
+
+    #[test]
+    fn voxel_region_negative_window_clips() {
+        // Column partially left of the window: only the inside part is packed.
+        let size = [4u32, 2, 1];
+        let compact = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let (_, extent, _, padded) =
+            pack_voxel_region([-6, 0, 0], size, [-4, 0, 0], [8, 8, 8], &compact).unwrap();
+        assert_eq!(extent.width, 2, "only x -2..0 is inside the window");
+        assert_eq!(padded[0], 3, "first inside voxel is compact x=2");
+        assert_eq!(padded[1], 4);
+        assert_eq!(padded[256], 7);
+        assert_eq!(padded[257], 8);
+    }
 }
