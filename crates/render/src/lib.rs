@@ -1,3 +1,21 @@
+//! The world renderer.
+//!
+//! Frame layout, in order:
+//!
+//! 1. **depth prepass** - opaque geometry, positions and the alpha test only.
+//!    Everything after it is shaded exactly once per visible pixel instead of
+//!    once per drawn fragment, which is where most of the old cost went.
+//! 2. **world pass** into a floating point target - sky, terrain, block outline.
+//! 3. **water pass** - reads the scene depth and a copy of the scene colour for
+//!    screen space reflections.
+//! 4. **bloom** - a small mip chain, threshold on the way down, tent filter on
+//!    the way back up.
+//! 5. **composite** - bloom, exposure and the ACES tonemap into the swapchain.
+//! 6. **interface**.
+//!
+//! Lighting runs in linear radiance the whole way through and is only mapped to
+//! display range in step 5. See `shaders/common.wgsl` for the model itself.
+
 pub mod atlas;
 pub mod camera;
 pub mod frustum;
@@ -30,407 +48,18 @@ pub enum RenderError {
     RequestDevice(#[from] wgpu::RequestDeviceError),
 }
 
-const TERRAIN_SHADER: &str = r#"
-struct Uniforms {
-    view_proj: mat4x4<f32>,
-    camera: vec4<f32>,
-    sun_dir: vec4<f32>,
-    params: vec4<f32>,
-    sky: vec4<f32>,
-    world_origin: vec4<f32>,
-};
+/// WGSL has no include directive, so the shared prelude is pasted in front of
+/// each world shader here instead.
+const COMMON_WGSL: &str = include_str!("../shaders/common.wgsl");
+const TERRAIN_WGSL: &str = include_str!("../shaders/terrain.wgsl");
+const SKY_WGSL: &str = include_str!("../shaders/sky.wgsl");
+const WATER_WGSL: &str = include_str!("../shaders/water.wgsl");
+const HIGHLIGHT_WGSL: &str = include_str!("../shaders/highlight.wgsl");
+const POST_WGSL: &str = include_str!("../shaders/post.wgsl");
 
-@group(0) @binding(0) var<uniform> uniforms: Uniforms;
-@group(0) @binding(1) var atlas: texture_2d<f32>;
-@group(0) @binding(2) var atlas_sampler: sampler;
-@group(1) @binding(0) var world_tex: texture_3d<u32>;
-
-// Not fully black, so an unlit cave stays readable instead of turning into a void.
-const CAVE_FLOOR: f32 = 0.045;
-
-struct VertexOutput {
-    @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-    @location(1) ao: f32,
-    @location(2) shade: f32,
-    @location(3) emissive: f32,
-    @location(4) world_position: vec3<f32>,
-    @location(5) sky_light: f32,
-    @location(6) block_light: f32,
-};
-
-@vertex
-fn vs_main(
-    @location(0) position: vec3<f32>,
-    @location(1) uv: vec2<f32>,
-    @location(2) ao: f32,
-    @location(3) shade: f32,
-    @location(4) emissive: f32,
-    @location(5) sky_light: f32,
-    @location(6) block_light: f32,
-) -> VertexOutput {
-    var out: VertexOutput;
-    out.position = uniforms.view_proj * vec4<f32>(position, 1.0);
-    out.uv = uv;
-    out.ao = ao;
-    out.shade = shade;
-    out.emissive = emissive;
-    out.world_position = position;
-    out.sky_light = sky_light;
-    out.block_light = block_light;
-    return out;
+fn world_shader(body: &str) -> String {
+    format!("{COMMON_WGSL}\n{body}")
 }
-
-// params.x = ray-traced shadows on/off, params.y = sun intensity, params.z = ambient level.
-// Sky light gates every daylight term, so anything roofed over goes dark; block
-// light is independent of the time of day.
-fn surface_light(sky_light: f32, block_light: f32, shade: f32, sun_visibility: f32) -> f32 {
-    let sun = sky_light * uniforms.params.y * sun_visibility * shade;
-    let ambient = sky_light * uniforms.params.z;
-    let torch = block_light * 1.05;
-    return max(sun * 0.72 + ambient, torch);
-}
-
-// The world texture stores opacity per voxel as (x, z, y); see Renderer::ensure_world_window.
-fn voxel_opaque(x: i32, y: i32, z: i32) -> bool {
-    let dim = vec3<i32>(textureDimensions(world_tex));
-    let q = vec3<i32>(x, z, y) - vec3<i32>(uniforms.world_origin.xyz);
-    if (q.x < 0 || q.y < 0 || q.z < 0 || q.x >= dim.x || q.y >= dim.y || q.z >= dim.z) {
-        return false;
-    }
-    return textureLoad(world_tex, q, 0).x > 0u;
-}
-
-// Amanatides-Woo voxel traversal towards the sun. Returns 1.0 when the ray
-// escapes to the sky and 0.0 when an opaque voxel blocks it.
-fn trace_sun(p0: vec3<f32>, dir: vec3<f32>, max_dist: f32) -> f32 {
-    let d = normalize(dir);
-    var pos = vec3<i32>(floor(p0));
-    let sgn = sign(d);
-    let live = abs(d) > vec3<f32>(1e-6);
-    let delta = select(vec3<f32>(1e9), abs(1.0 / d), live);
-    let boundary = vec3<f32>(pos) + max(sgn, vec3<f32>(0.0));
-    var tmax = select(vec3<f32>(1e9), (boundary - p0) / d, live);
-    var t = 0.0;
-    for (var i = 0; i < 40; i = i + 1) {
-        if (tmax.x < tmax.y && tmax.x < tmax.z) {
-            t = tmax.x;
-            pos.x = pos.x + i32(sgn.x);
-            tmax.x = tmax.x + delta.x;
-        } else if (tmax.y < tmax.z) {
-            t = tmax.y;
-            pos.y = pos.y + i32(sgn.y);
-            tmax.y = tmax.y + delta.y;
-        } else {
-            t = tmax.z;
-            pos.z = pos.z + i32(sgn.z);
-            tmax.z = tmax.z + delta.z;
-        }
-        if (t > max_dist) {
-            return 1.0;
-        }
-        if (voxel_opaque(pos.x, pos.y, pos.z)) {
-            return 0.0;
-        }
-    }
-    return 1.0;
-}
-
-// Three rays with sub-voxel origin jitter give cheap penumbra softness.
-fn sun_visibility(world_pos: vec3<f32>) -> f32 {
-    // sun_dir points from the sun towards the ground, so rays march along -sun_dir.
-    let sun = -normalize(uniforms.sun_dir.xyz);
-    let p0 = world_pos + sun * 0.02;
-    let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(sun.y) > 0.99);
-    let t1 = normalize(cross(sun, up));
-    let t2 = cross(sun, t1);
-    var sum = trace_sun(p0, sun, uniforms.sun_dir.w);
-    let soft = min(uniforms.sun_dir.w, 16.0);
-    sum = sum + trace_sun(p0 + (t1 + t2) * 0.28, sun, soft);
-    sum = sum + trace_sun(p0 + (t2 - t1) * 0.28, sun, soft);
-    return sum / 3.0;
-}
-
-@fragment
-fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let color = textureSample(atlas, atlas_sampler, input.uv);
-    if (color.a < 0.05) {
-        discard;
-    }
-    let distance = distance(input.world_position, uniforms.camera.xyz);
-    let near = distance < 110.0;
-    let traced = select(
-        1.0,
-        select(1.0, sun_visibility(input.world_position), near),
-        uniforms.params.x > 0.5,
-    );
-    let sun_visibility = mix(1.0, traced, step(0.04, uniforms.params.y));
-    let held = clamp(1.15 - distance / 15.0, 0.0, 1.0) * 0.9;
-    let light = max(surface_light(input.sky_light, input.block_light, input.shade, sun_visibility), held);
-    let lit = mix(clamp(light * input.ao, CAVE_FLOOR, 1.25), 1.25, clamp(input.emissive, 0.0, 1.0));
-    let underwater = uniforms.params.w > 0.5;
-    let fog_start = select(uniforms.camera.w * 0.82, 2.0, underwater);
-    let fog_end = select(uniforms.camera.w * 0.98, 26.0, underwater);
-    let fog = smoothstep(fog_start, fog_end, distance);
-    let sky = uniforms.sky.rgb;
-    // Submerged vision: everything fades into deep blue-green within a few blocks.
-    let fog_color = select(
-        sky,
-        mix(
-            vec3<f32>(0.012, 0.05, 0.09),
-            vec3<f32>(0.05, 0.26, 0.4),
-            uniforms.params.y,
-        ),
-        underwater,
-    );
-    let shaded = color.rgb * lit;
-    return vec4<f32>(mix(shaded, fog_color, fog), 1.0);
-}
-"#;
-
-const WATER_SHADER: &str = r#"
-struct Uniforms {
-    view_proj: mat4x4<f32>,
-    camera: vec4<f32>,
-    sun_dir: vec4<f32>,
-    params: vec4<f32>,
-    sky: vec4<f32>,
-    world_origin: vec4<f32>,
-};
-
-@group(0) @binding(0) var<uniform> uniforms: Uniforms;
-@group(0) @binding(1) var atlas: texture_2d<f32>;
-@group(0) @binding(2) var atlas_sampler: sampler;
-@group(1) @binding(0) var world_tex: texture_3d<u32>;
-@group(2) @binding(0) var<uniform> time: vec4<f32>;
-@group(3) @binding(0) var scene_depth: texture_2d<f32>;
-@group(3) @binding(1) var scene_color: texture_2d<f32>;
-
-const CAVE_FLOOR: f32 = 0.045;
-
-struct VertexOutput {
-    @builtin(position) position: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-    @location(1) ao: f32,
-    @location(2) shade: f32,
-    @location(3) emissive: f32,
-    @location(4) world_position: vec3<f32>,
-    @location(5) sky_light: f32,
-    @location(6) block_light: f32,
-};
-
-@vertex
-fn vs_main(
-    @location(0) position: vec3<f32>,
-    @location(1) uv: vec2<f32>,
-    @location(2) ao: f32,
-    @location(3) shade: f32,
-    @location(4) emissive: f32,
-    @location(5) sky_light: f32,
-    @location(6) block_light: f32,
-) -> VertexOutput {
-    var out: VertexOutput;
-    out.position = uniforms.view_proj * vec4<f32>(position, 1.0);
-    out.uv = uv;
-    out.ao = ao;
-    out.shade = shade;
-    out.emissive = emissive;
-    out.world_position = position;
-    out.sky_light = sky_light;
-    out.block_light = block_light;
-    return out;
-}
-
-// params.x = ray-traced shadows on/off, params.y = sun intensity, params.z = ambient level.
-fn surface_light(sky_light: f32, block_light: f32, shade: f32, sun_visibility: f32) -> f32 {
-    let sun = sky_light * uniforms.params.y * sun_visibility * shade;
-    let ambient = sky_light * uniforms.params.z;
-    let torch = block_light * 1.05;
-    return max(sun * 0.72 + ambient, torch);
-}
-
-fn voxel_opaque(x: i32, y: i32, z: i32) -> bool {
-    let dim = vec3<i32>(textureDimensions(world_tex));
-    let q = vec3<i32>(x, z, y) - vec3<i32>(uniforms.world_origin.xyz);
-    if (q.x < 0 || q.y < 0 || q.z < 0 || q.x >= dim.x || q.y >= dim.y || q.z >= dim.z) {
-        return false;
-    }
-    return textureLoad(world_tex, q, 0).x > 0u;
-}
-
-fn trace_sun(p0: vec3<f32>, dir: vec3<f32>, max_dist: f32) -> f32 {
-    let d = normalize(dir);
-    var pos = vec3<i32>(floor(p0));
-    let sgn = sign(d);
-    let live = abs(d) > vec3<f32>(1e-6);
-    let delta = select(vec3<f32>(1e9), abs(1.0 / d), live);
-    let boundary = vec3<f32>(pos) + max(sgn, vec3<f32>(0.0));
-    var tmax = select(vec3<f32>(1e9), (boundary - p0) / d, live);
-    var t = 0.0;
-    for (var i = 0; i < 40; i = i + 1) {
-        if (tmax.x < tmax.y && tmax.x < tmax.z) {
-            t = tmax.x;
-            pos.x = pos.x + i32(sgn.x);
-            tmax.x = tmax.x + delta.x;
-        } else if (tmax.y < tmax.z) {
-            t = tmax.y;
-            pos.y = pos.y + i32(sgn.y);
-            tmax.y = tmax.y + delta.y;
-        } else {
-            t = tmax.z;
-            pos.z = pos.z + i32(sgn.z);
-            tmax.z = tmax.z + delta.z;
-        }
-        if (t > max_dist) {
-            return 1.0;
-        }
-        if (voxel_opaque(pos.x, pos.y, pos.z)) {
-            return 0.0;
-        }
-    }
-    return 1.0;
-}
-
-fn sun_visibility(world_pos: vec3<f32>) -> f32 {
-    // sun_dir points from the sun towards the ground, so rays march along -sun_dir.
-    let sun = -normalize(uniforms.sun_dir.xyz);
-    let p0 = world_pos + sun * 0.02;
-    let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(sun.y) > 0.99);
-    let t1 = normalize(cross(sun, up));
-    let t2 = cross(sun, t1);
-    var sum = trace_sun(p0, sun, uniforms.sun_dir.w);
-    let soft = min(uniforms.sun_dir.w, 16.0);
-    sum = sum + trace_sun(p0 + (t1 + t2) * 0.28, sun, soft);
-    sum = sum + trace_sun(p0 + (t2 - t1) * 0.28, sun, soft);
-    return sum / 3.0;
-}
-
-fn to_screen(world: vec3<f32>) -> vec4<f32> {
-    let clip = uniforms.view_proj * vec4<f32>(world, 1.0);
-    if (clip.w <= 0.0) {
-        return vec4<f32>(-1.0);
-    }
-    let ndc = clip.xyz / clip.w;
-    return vec4<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, ndc.z, 1.0);
-}
-
-// Screen-space ray march against the depth buffer, with a binary-search
-// refinement; on a hit the already rendered scene is sampled as the mirror
-// image, otherwise the ray escapes to the sky.
-fn ssr_color(world_pos: vec3<f32>, sky: vec3<f32>) -> vec3<f32> {
-    let view = normalize(world_pos - uniforms.camera.xyz);
-    let r = reflect(view, vec3<f32>(0.0, 1.0, 0.0));
-    if (r.y < 0.03) {
-        return sky;
-    }
-    let dim = vec2<f32>(textureDimensions(scene_depth));
-    var t_prev = 0.0;
-    var t = 0.4;
-    var hit = vec2<f32>(-1.0);
-    for (var i = 0; i < 24; i = i + 1) {
-        let s = to_screen(world_pos + r * t);
-        if (s.w <= 0.0 || s.x < 0.0 || s.x > 1.0 || s.y < 0.0 || s.y > 1.0) {
-            break;
-        }
-        let depth = textureLoad(scene_depth, vec2<i32>(floor(s.xy * dim)), 0).x;
-        if (s.z > depth + 0.00025) {
-            var lo = t_prev;
-            var hi = t;
-            for (var j = 0; j < 6; j = j + 1) {
-                let mid = (lo + hi) * 0.5;
-                let sm = to_screen(world_pos + r * mid);
-                if (sm.w <= 0.0) {
-                    lo = mid;
-                    continue;
-                }
-                let dm = textureLoad(scene_depth, vec2<i32>(floor(sm.xy * dim)), 0).x;
-                if (sm.z > dm + 0.00025) {
-                    hi = mid;
-                } else {
-                    lo = mid;
-                }
-            }
-            hit = to_screen(world_pos + r * hi).xy;
-            break;
-        }
-        t_prev = t;
-        t = t * 1.4 + 0.12;
-        if (t > 48.0) {
-            break;
-        }
-    }
-    if (hit.x < 0.0) {
-        return sky;
-    }
-    let cdim = vec2<f32>(textureDimensions(scene_color));
-    return textureLoad(scene_color, vec2<i32>(floor(hit * cdim)), 0).rgb;
-}
-
-@fragment
-fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let color = textureSample(atlas, atlas_sampler, input.uv);
-    let distance = distance(input.world_position, uniforms.camera.xyz);
-    let sky = uniforms.sky.rgb;
-    let near = distance < 110.0;
-    let traced = select(
-        1.0,
-        select(1.0, sun_visibility(input.world_position), near),
-        uniforms.params.x > 0.5,
-    );
-    let sun_visibility = mix(1.0, traced, step(0.04, uniforms.params.y));
-    let held = clamp(1.15 - distance / 15.0, 0.0, 1.0) * 0.9;
-    let light = max(surface_light(input.sky_light, input.block_light, input.shade, sun_visibility), held);
-    var shaded = color.rgb * clamp(light * input.ao, CAVE_FLOOR, 1.25);
-    let shimmer = 0.88
-        + 0.12 * sin(time.x * 1.6 + input.world_position.x * 1.7 + input.world_position.z * 2.3);
-    shaded = shaded * shimmer;
-    let view = normalize(input.world_position - uniforms.camera.xyz);
-    let fresnel = 0.035 + 0.5 * pow(clamp(1.0 + view.y, 0.0, 1.0), 5.0);
-    let reflection = select(
-        ssr_color(input.world_position, sky),
-        sky,
-        distance > uniforms.camera.w * 0.82,
-    );
-    let combined = mix(shaded, reflection, clamp(fresnel * 1.6, 0.0, 0.85));
-    let underwater = uniforms.params.w > 0.5;
-    let fog_start = select(uniforms.camera.w * 0.82, 2.0, underwater);
-    let fog_end = select(uniforms.camera.w * 0.98, 26.0, underwater);
-    let fog = smoothstep(fog_start, fog_end, distance);
-    let fog_color = select(
-        sky,
-        mix(
-            vec3<f32>(0.012, 0.05, 0.09),
-            vec3<f32>(0.05, 0.26, 0.4),
-            uniforms.params.y,
-        ),
-        underwater,
-    );
-    return vec4<f32>(mix(combined, fog_color, fog), 0.72);
-}
-"#;
-
-const HIGHLIGHT_SHADER: &str = r#"
-struct CameraUniforms {
-    view_proj: mat4x4<f32>,
-};
-struct BlockOrigin {
-    origin: vec4<f32>,
-};
-
-@group(0) @binding(0) var<uniform> camera: CameraUniforms;
-@group(1) @binding(0) var<uniform> block: BlockOrigin;
-
-@vertex
-fn vs_main(@location(0) corner: vec3<f32>) -> @builtin(position) vec4<f32> {
-    let inflated = corner * 1.004 - vec3<f32>(0.002);
-    return camera.view_proj * vec4<f32>(inflated + block.origin.xyz, 1.0);
-}
-
-@fragment
-fn fs_main() -> @location(0) vec4<f32> {
-    return vec4<f32>(0.02, 0.02, 0.02, 1.0);
-}
-"#;
 
 const CUBE_EDGE_VERTICES: [[f32; 3]; 24] = [
     [0.0, 0.0, 0.0], [1.0, 0.0, 0.0],
@@ -451,28 +80,68 @@ const CUBE_EDGE_VERTICES: [[f32; 3]; 24] = [
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct FrameUniforms {
     view_proj: [[f32; 4]; 4],
+    inv_view_proj: [[f32; 4]; 4],
     camera: [f32; 4],
     sun_dir: [f32; 4],
+    sun_color: [f32; 4],
+    sky_horizon: [f32; 4],
+    sky_zenith: [f32; 4],
+    ambient: [f32; 4],
     params: [f32; 4],
-    sky: [f32; 4],
     world_origin: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct PostUniforms {
+    params: [f32; 4],
+}
+
+/// Everything the renderer needs that changes from frame to frame.
+///
+/// The colour fields come straight from `lympha_world::daylight`, so the time of
+/// day is decided in one place and merely transported here.
 pub struct FrameParams<'a, 'b> {
     pub camera: &'a Camera,
     pub ui: Option<UiFrame<'a, 'b>>,
     pub highlight: Option<[f32; 3]>,
-    pub sky: [f32; 3],
+    /// Sky colour at the horizon.
+    pub sky_horizon: [f32; 3],
+    /// Sky colour straight up.
+    pub sky_zenith: [f32; 3],
+    /// Tint of the direct sun or moon.
+    pub sun_color: [f32; 3],
+    /// Tint of the sky light that reaches shaded surfaces.
+    pub ambient_color: [f32; 3],
+    /// Direction the sunlight travels.
     pub sun_dir: [f32; 3],
     pub light_intensity: f32,
     pub ambient: f32,
     pub underwater: bool,
+    /// Overall brightness before the tonemap. 1.0 is neutral.
+    pub exposure: f32,
+    /// Strength of the light the player carries. 0.0 turns it off.
+    pub lantern: f32,
+    /// Bloom strength. 0.0 skips the bloom passes entirely.
+    pub bloom: f32,
+    /// How far the world is actually drawn, in blocks. Anchors the distance haze.
+    pub view_distance: f32,
+}
+
+pub struct UiFrame<'layer, 'prims> {
+    pub layer: &'layer mut UiLayer,
+    pub prims: &'prims [egui::ClippedPrimitive],
+    pub screen: ScreenDescriptor,
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-
+/// Floating point, so a torch flame and a sunlit wall keep their real ratio all
+/// the way to the tonemap.
+const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Maximum length of a shadow ray in blocks, mirrored into `uniforms.sun_dir.w`.
-const SUN_TRACE_DISTANCE: f32 = 32.0;
+const SUN_TRACE_DISTANCE: f32 = 34.0;
+/// Bloom mip levels below half resolution. Four reaches wide enough to glow.
+const BLOOM_MIPS: usize = 4;
 
 struct MeshBuffers {
     vertices: wgpu::Buffer,
@@ -501,6 +170,178 @@ impl SectionStore {
     }
 }
 
+/// One level of the bloom chain, with the bind group that reads it.
+struct BloomMip {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    source_bg: wgpu::BindGroup,
+}
+
+/// Every screen-sized resource. Rebuilt as a unit on resize, which keeps the
+/// bind groups that point at these views from ever going stale one by one.
+struct Targets {
+    _depth: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    hdr: wgpu::Texture,
+    hdr_view: wgpu::TextureView,
+    scene_copy: wgpu::Texture,
+    /// Scene depth plus the colour copy, for the water pass.
+    scene_bg: wgpu::BindGroup,
+    /// Reads the HDR target, for the bloom threshold pass.
+    hdr_source_bg: wgpu::BindGroup,
+    /// Reads the HDR target and the finished bloom, for the tonemap.
+    composite_bg: wgpu::BindGroup,
+    bloom: Vec<BloomMip>,
+    width: u32,
+    height: u32,
+}
+
+impl Targets {
+    fn new(
+        device: &wgpu::Device,
+        scene_bgl: &wgpu::BindGroupLayout,
+        post_bgl: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        post_buffer: &wgpu::Buffer,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
+        let extent = |w: u32, h: u32| wgpu::Extent3d {
+            width: w.max(1),
+            height: h.max(1),
+            depth_or_array_layers: 1,
+        };
+        let depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lympha-depth"),
+            size: extent(width, height),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
+        let hdr = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lympha-hdr"),
+            size: extent(width, height),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: HDR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let hdr_view = hdr.create_view(&wgpu::TextureViewDescriptor::default());
+        let scene_copy = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lympha-scene-copy"),
+            size: extent(width, height),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: HDR_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let scene_copy_view = scene_copy.create_view(&wgpu::TextureViewDescriptor::default());
+        let scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lympha-scene-bg"),
+            layout: scene_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&scene_copy_view),
+                },
+            ],
+        });
+
+        let mut mip_textures = Vec::with_capacity(BLOOM_MIPS);
+        let mut mip_views = Vec::with_capacity(BLOOM_MIPS);
+        for level in 0..BLOOM_MIPS {
+            let divisor = 1u32 << (level as u32 + 1);
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("lympha-bloom-mip"),
+                size: extent(width / divisor, height / divisor),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            mip_views.push(texture.create_view(&wgpu::TextureViewDescriptor::default()));
+            mip_textures.push(texture);
+        }
+        // One layout serves every post pipeline, so each bind group has to fill
+        // the second texture slot as well. Only the composite actually reads it;
+        // everywhere else it repeats the source, because a texture bound while
+        // the same pass renders into it is a validation error even if unused.
+        let bind = |label: &str, source: &wgpu::TextureView, bloom: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: post_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(source),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(bloom),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: post_buffer.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+        let hdr_source_bg = bind("lympha-hdr-source-bg", &hdr_view, &hdr_view);
+        let composite_bg = bind("lympha-composite-bg", &hdr_view, &mip_views[0]);
+        let mut mip_bind_groups = Vec::with_capacity(mip_views.len());
+        for view in &mip_views {
+            mip_bind_groups.push(bind("lympha-bloom-source-bg", view, view));
+        }
+        let bloom = mip_views
+            .into_iter()
+            .zip(mip_textures)
+            .zip(mip_bind_groups)
+            .map(|((view, texture), source_bg)| BloomMip {
+                _texture: texture,
+                view,
+                source_bg,
+            })
+            .collect();
+
+        Self {
+            _depth: depth,
+            depth_view,
+            hdr,
+            hdr_view,
+            scene_copy,
+            scene_bg,
+            hdr_source_bg,
+            composite_bg,
+            bloom,
+            width,
+            height,
+        }
+    }
+}
+
 pub struct Renderer {
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
@@ -510,38 +351,63 @@ pub struct Renderer {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     needs_reconfigure: bool,
-    terrain_pipeline: wgpu::RenderPipeline,
-    terrain_bind_group: wgpu::BindGroup,
     uniform_buffer: wgpu::Buffer,
-    water_pipeline: wgpu::RenderPipeline,
-    water_time_buffer: wgpu::Buffer,
-    water_time_bg: wgpu::BindGroup,
-    ssr_bgl: wgpu::BindGroupLayout,
-    ssr_bg: wgpu::BindGroup,
-    depth_texture: wgpu::Texture,
-    reflection_texture: wgpu::Texture,
+    post_buffer: wgpu::Buffer,
+    frame_bg: wgpu::BindGroup,
+    linear_sampler: wgpu::Sampler,
+    scene_bgl: wgpu::BindGroupLayout,
+    post_bgl: wgpu::BindGroupLayout,
     world_bgl: wgpu::BindGroupLayout,
     world_texture: wgpu::Texture,
-    world_view: wgpu::TextureView,
     world_bg: wgpu::BindGroup,
     world_origin: [i32; 3],
     world_size: [u32; 3],
-    shadows_enabled: bool,
-    started: Instant,
+    depth_pipeline: wgpu::RenderPipeline,
+    sky_pipeline: wgpu::RenderPipeline,
+    terrain_pipeline: wgpu::RenderPipeline,
+    water_pipeline: wgpu::RenderPipeline,
     highlight_pipeline: wgpu::RenderPipeline,
+    bloom_bright_pipeline: wgpu::RenderPipeline,
+    bloom_down_pipeline: wgpu::RenderPipeline,
+    bloom_up_pipeline: wgpu::RenderPipeline,
+    composite_pipeline: wgpu::RenderPipeline,
     highlight_camera_bg: wgpu::BindGroup,
     highlight_offset_buffer: wgpu::Buffer,
     highlight_offset_bg: wgpu::BindGroup,
     highlight_verts: wgpu::Buffer,
-    depth_view: wgpu::TextureView,
+    targets: Targets,
+    shadow_quality: f32,
+    started: Instant,
     store: SectionStore,
     drawn_sections: usize,
 }
 
-pub struct UiFrame<'layer, 'prims> {
-    pub layer: &'layer mut UiLayer,
-    pub prims: &'prims [egui::ClippedPrimitive],
-    pub screen: ScreenDescriptor,
+/// Mesh vertex layout: position, atlas uv, and one word holding ambient
+/// occlusion, both light channels, the face normal and the emissive level.
+const VERTEX_LAYOUT: [wgpu::VertexAttribute; 3] = [
+    wgpu::VertexAttribute {
+        offset: 0,
+        shader_location: 0,
+        format: wgpu::VertexFormat::Float32x3,
+    },
+    wgpu::VertexAttribute {
+        offset: 12,
+        shader_location: 1,
+        format: wgpu::VertexFormat::Float32x2,
+    },
+    wgpu::VertexAttribute {
+        offset: 20,
+        shader_location: 2,
+        format: wgpu::VertexFormat::Uint32,
+    },
+];
+
+fn vertex_buffer_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<BlockVertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &VERTEX_LAYOUT,
+    }
 }
 
 impl Renderer {
@@ -579,17 +445,18 @@ impl Renderer {
             wgpu::PresentMode::AutoNoVsync
         };
         config.desired_maximum_frame_latency = 2;
-        config.usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+        config.usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
         surface.configure(&device, &config);
-
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("lympha-terrain"),
-            source: wgpu::ShaderSource::Wgsl(TERRAIN_SHADER.into()),
-        });
 
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lympha-frame-uniforms"),
             size: std::mem::size_of::<FrameUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let post_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lympha-post-uniforms"),
+            size: std::mem::size_of::<PostUniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -637,9 +504,21 @@ impl Renderer {
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
+        // Bloom needs real bilinear taps; the atlas sampler is deliberately
+        // nearest and cannot be reused for it.
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("lympha-linear-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
 
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("lympha-terrain-bgl"),
+        let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lympha-frame-bgl"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -671,47 +550,9 @@ impl Renderer {
                 },
             ],
         });
-        // The voxel opacity texture lives in its own bind group so it can be
-        // swapped when the window recenters without touching the atlas group.
-        let world_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("lympha-world-opacity"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D3,
-            format: wgpu::TextureFormat::R8Uint,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let world_view = world_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let world_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("lympha-world-bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Uint,
-                    view_dimension: wgpu::TextureViewDimension::D3,
-                    multisampled: false,
-                },
-                count: None,
-            }],
-        });
-        let world_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("lympha-world-bg"),
-            layout: &world_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&world_view),
-            }],
-        });
-        let terrain_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("lympha-terrain-bg"),
-            layout: &bind_group_layout,
+        let frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lympha-frame-bg"),
+            layout: &frame_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -728,65 +569,168 @@ impl Renderer {
             ],
         });
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("lympha-terrain-pl"),
-            bind_group_layouts: &[Some(&bind_group_layout), Some(&world_bgl)],
+        // The voxel opacity window lives in its own bind group so recentering it
+        // rebuilds one small group instead of the whole frame binding.
+        let world_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lympha-world-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Uint,
+                    view_dimension: wgpu::TextureViewDimension::D3,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let world_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lympha-world-opacity"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::R8Uint,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let world_view = world_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let world_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lympha-world-bg"),
+            layout: &world_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&world_view),
+            }],
+        });
+
+        // Scene depth and the colour copy the water pass marches through.
+        let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lympha-scene-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lympha-post-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(
+                            std::mem::size_of::<PostUniforms>() as u64,
+                        ),
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let terrain_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lympha-terrain"),
+            source: wgpu::ShaderSource::Wgsl(world_shader(TERRAIN_WGSL).into()),
+        });
+        let sky_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lympha-sky"),
+            source: wgpu::ShaderSource::Wgsl(world_shader(SKY_WGSL).into()),
+        });
+        let water_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lympha-water"),
+            source: wgpu::ShaderSource::Wgsl(world_shader(WATER_WGSL).into()),
+        });
+        let post_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lympha-post"),
+            source: wgpu::ShaderSource::Wgsl(POST_WGSL.into()),
+        });
+        let highlight_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lympha-highlight"),
+            source: wgpu::ShaderSource::Wgsl(HIGHLIGHT_WGSL.into()),
+        });
+
+        let world_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("lympha-world-pl"),
+            bind_group_layouts: &[Some(&frame_bgl), Some(&world_bgl)],
             immediate_size: 0,
         });
-        let terrain_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("lympha-terrain-pipeline"),
-            layout: Some(&pipeline_layout),
+        let water_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("lympha-water-pl"),
+            bind_group_layouts: &[Some(&frame_bgl), Some(&world_bgl), Some(&scene_bgl)],
+            immediate_size: 0,
+        });
+        let post_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("lympha-post-pl"),
+            bind_group_layouts: &[Some(&post_bgl)],
+            immediate_size: 0,
+        });
+
+        // Depth only. No colour target and no lighting: this pass exists purely
+        // so the shading pass can reject hidden fragments before running.
+        let depth_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("lympha-depth-prepass"),
+            layout: Some(&world_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
+                module: &terrain_module,
+                entry_point: Some("vs_depth"),
                 compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<BlockVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            offset: 0,
-                            shader_location: 0,
-                            format: wgpu::VertexFormat::Float32x3,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 12,
-                            shader_location: 1,
-                            format: wgpu::VertexFormat::Float32x2,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 20,
-                            shader_location: 2,
-                            format: wgpu::VertexFormat::Float32,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 24,
-                            shader_location: 3,
-                            format: wgpu::VertexFormat::Float32,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 28,
-                            shader_location: 4,
-                            format: wgpu::VertexFormat::Float32,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 32,
-                            shader_location: 5,
-                            format: wgpu::VertexFormat::Float32,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 36,
-                            shader_location: 6,
-                            format: wgpu::VertexFormat::Float32,
-                        },
-                    ],
-                })],
+                buffers: &[Some(vertex_buffer_layout())],
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
+                module: &terrain_module,
+                entry_point: Some("fs_depth"),
                 compilation_options: Default::default(),
-                targets: &[Some(config.format.into())],
+                targets: &[],
             }),
             primitive: wgpu::PrimitiveState {
                 cull_mode: Some(wgpu::Face::Back),
@@ -799,6 +743,100 @@ impl Renderer {
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        // Everything in the world pass tests against the prepass depth without
+        // writing to it, which is what lets the hardware reject early.
+        let world_depth = wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: Default::default(),
+            bias: Default::default(),
+        };
+        let terrain_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("lympha-terrain-pipeline"),
+            layout: Some(&world_layout),
+            vertex: wgpu::VertexState {
+                module: &terrain_module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(vertex_buffer_layout())],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &terrain_module,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(HDR_FORMAT.into())],
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(world_depth.clone()),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("lympha-sky-pipeline"),
+            layout: Some(&world_layout),
+            vertex: wgpu::VertexState {
+                module: &sky_module,
+                entry_point: Some("vs_sky"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &sky_module,
+                entry_point: Some("fs_sky"),
+                compilation_options: Default::default(),
+                targets: &[Some(HDR_FORMAT.into())],
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            // Drawn first, over the whole frame, so it needs no depth test of
+            // its own; the terrain then draws on top of it normally.
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let water_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("lympha-water-pipeline"),
+            layout: Some(&water_layout),
+            vertex: wgpu::VertexState {
+                module: &water_module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(vertex_buffer_layout())],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &water_module,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(world_depth.clone()),
             multisample: Default::default(),
             multiview_mask: None,
             cache: None,
@@ -859,10 +897,6 @@ impl Renderer {
             contents: bytemuck::cast_slice(&CUBE_EDGE_VERTICES),
             usage: wgpu::BufferUsages::VERTEX,
         });
-        let highlight_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("lympha-highlight"),
-            source: wgpu::ShaderSource::Wgsl(HIGHLIGHT_SHADER.into()),
-        });
         let highlight_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("lympha-highlight-pl"),
             bind_group_layouts: &[Some(&highlight_camera_bgl), Some(&highlight_offset_bgl)],
@@ -889,201 +923,84 @@ impl Renderer {
                 module: &highlight_module,
                 entry_point: Some("fs_main"),
                 compilation_options: Default::default(),
-                targets: &[Some(config.format.into())],
+                targets: &[Some(HDR_FORMAT.into())],
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::LineList,
                 cull_mode: None,
                 ..Default::default()
             },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
+            depth_stencil: Some(world_depth),
             multisample: Default::default(),
             multiview_mask: None,
             cache: None,
         });
 
-        let water_time_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lympha-water-time"),
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let water_time_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("lympha-water-time-bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: std::num::NonZeroU64::new(16),
-                },
-                count: None,
-            }],
-        });
-        let water_time_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("lympha-water-time-bg"),
-            layout: &water_time_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: water_time_buffer.as_entire_binding(),
-            }],
-        });
-        let (depth_texture, depth_view) = create_depth_target(&device, config.width, config.height);
-        let reflection_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("lympha-reflection"),
-            size: wgpu::Extent3d {
-                width: config.width.max(1),
-                height: config.height.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: config.format.into(),
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let ssr_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("lympha-ssr-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+        let post_pipeline = |label: &str, entry: &str, format: wgpu::TextureFormat, additive: bool| {
+            let blend = if additive {
+                Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
                     },
-                    count: None,
+                })
+            } else {
+                None
+            };
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&post_layout),
+                vertex: wgpu::VertexState {
+                    module: &post_module,
+                    entry_point: Some("vs_fullscreen"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
                 },
-            ],
-        });
-        let ssr_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("lympha-ssr-bg"),
-            layout: &ssr_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&reflection_texture
-                        .create_view(&wgpu::TextureViewDescriptor::default())),
-                },
-            ],
-        });
-        let water_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("lympha-water"),
-            source: wgpu::ShaderSource::Wgsl(WATER_SHADER.into()),
-        });
-        let water_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("lympha-water-pl"),
-            bind_group_layouts: &[
-                Some(&bind_group_layout),
-                Some(&world_bgl),
-                Some(&water_time_bgl),
-                Some(&ssr_bgl),
-            ],
-            immediate_size: 0,
-        });
-        let water_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("lympha-water-pipeline"),
-            layout: Some(&water_layout),
-            vertex: wgpu::VertexState {
-                module: &water_module,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<BlockVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            offset: 0,
-                            shader_location: 0,
-                            format: wgpu::VertexFormat::Float32x3,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 12,
-                            shader_location: 1,
-                            format: wgpu::VertexFormat::Float32x2,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 20,
-                            shader_location: 2,
-                            format: wgpu::VertexFormat::Float32,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 24,
-                            shader_location: 3,
-                            format: wgpu::VertexFormat::Float32,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 28,
-                            shader_location: 4,
-                            format: wgpu::VertexFormat::Float32,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 32,
-                            shader_location: 5,
-                            format: wgpu::VertexFormat::Float32,
-                        },
-                        wgpu::VertexAttribute {
-                            offset: 36,
-                            shader_location: 6,
-                            format: wgpu::VertexFormat::Float32,
-                        },
-                    ],
-                })],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &water_module,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: config.format.into(),
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                // Read-only: the pass samples scene depth for SSR while drawing.
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+                fragment: Some(wgpu::FragmentState {
+                    module: &post_module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let bloom_bright_pipeline =
+            post_pipeline("lympha-bloom-bright", "fs_bright", HDR_FORMAT, false);
+        let bloom_down_pipeline = post_pipeline("lympha-bloom-down", "fs_down", HDR_FORMAT, false);
+        let bloom_up_pipeline = post_pipeline("lympha-bloom-up", "fs_up", HDR_FORMAT, true);
+        let composite_pipeline =
+            post_pipeline("lympha-composite", "fs_composite", config.format, false);
+
+        let targets = Targets::new(
+            &device,
+            &scene_bgl,
+            &post_bgl,
+            &linear_sampler,
+            &post_buffer,
+            config.width,
+            config.height,
+        );
 
         tracing::info!(
             adapter = %adapter_info.name,
             backend = ?adapter_info.backend,
             format = ?config.format,
+            srgb = config.format.is_srgb(),
             present_mode = ?config.present_mode,
             "graphics context ready"
         );
@@ -1096,30 +1013,33 @@ impl Renderer {
             surface,
             config,
             needs_reconfigure: false,
-            terrain_pipeline,
-            terrain_bind_group,
             uniform_buffer,
-            water_pipeline,
-            water_time_buffer,
-            water_time_bg,
-            ssr_bgl,
-            ssr_bg,
-            depth_texture,
-            reflection_texture,
+            post_buffer,
+            frame_bg,
+            linear_sampler,
+            scene_bgl,
+            post_bgl,
             world_bgl,
             world_texture,
-            world_view,
             world_bg,
             world_origin: [0, 0, 0],
             world_size: [1, 1, 1],
-            shadows_enabled: true,
-            started: Instant::now(),
+            depth_pipeline,
+            sky_pipeline,
+            terrain_pipeline,
+            water_pipeline,
             highlight_pipeline,
+            bloom_bright_pipeline,
+            bloom_down_pipeline,
+            bloom_up_pipeline,
+            composite_pipeline,
             highlight_camera_bg,
             highlight_offset_buffer,
             highlight_offset_bg,
             highlight_verts,
-            depth_view,
+            targets,
+            shadow_quality: 2.0,
+            started: Instant::now(),
             store: SectionStore::default(),
             drawn_sections: 0,
         })
@@ -1132,48 +1052,32 @@ impl Renderer {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
-        let (depth_texture, depth_view) =
-            create_depth_target(&self.device, width, height);
-        let reflection_texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("lympha-reflection"),
-            size: wgpu::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: self.config.format.into(),
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let reflection_view =
-            reflection_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.ssr_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("lympha-ssr-bg"),
-            layout: &self.ssr_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&reflection_view),
-                },
-            ],
-        });
-        self.depth_texture = depth_texture;
-        self.depth_view = depth_view;
-        self.reflection_texture = reflection_texture;
+        self.targets = Targets::new(
+            &self.device,
+            &self.scene_bgl,
+            &self.post_bgl,
+            &self.linear_sampler,
+            &self.post_buffer,
+            width,
+            height,
+        );
     }
 
-    pub fn set_shadows(&mut self, enabled: bool) {
-        if self.shadows_enabled != enabled {
-            tracing::info!(enabled, "shadows toggled");
+    /// Shadow quality: off, hard-edged, or soft with a traced penumbra.
+    ///
+    /// The soft setting casts several rays per pixel and costs roughly a third
+    /// of the frame in an open scene, so it is the player's call rather than a
+    /// fixed choice made here.
+    pub fn set_shadows(&mut self, enabled: bool, soft: bool) {
+        let quality = match (enabled, soft) {
+            (false, _) => 0.0,
+            (true, false) => 1.0,
+            (true, true) => 2.0,
+        };
+        if self.shadow_quality != quality {
+            tracing::info!(quality, "shadow quality changed");
         }
-        self.shadows_enabled = enabled;
+        self.shadow_quality = quality;
     }
 
     /// Current voxel opacity window, `[x, y, z]` block origin and `[sx, sy, sz]` extent.
@@ -1188,19 +1092,18 @@ impl Renderer {
         if self.world_origin == origin && self.world_size == size {
             return false;
         }
-        let size = [
-            size[0].max(1),
-            size[1].max(1),
-            size[2].max(1),
-        ];
+        let size = [size[0].max(1), size[1].max(1), size[2].max(1)];
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("lympha-world-opacity"),
-            // Texture axes are (width=X, height=Z, depth=Y) to match how the
-            // shaders index it: texel (x, z, y) - world_origin.
+            // Texture axes are (width=Y, height=X, depth=Z): the shaders read
+            // texel (y, x, z) - world_origin. Y is the row axis on purpose. A
+            // chunk column is 16x16 blocks tall, and rows have to be a multiple
+            // of 256 bytes; with X as rows every 16 byte row would be padded to
+            // 256 and a column upload would cost 1 MB instead of 64 KB.
             size: wgpu::Extent3d {
-                width: size[0],
-                height: size[2],
-                depth_or_array_layers: size[1],
+                width: size[1],
+                height: size[0],
+                depth_or_array_layers: size[2],
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -1219,15 +1122,15 @@ impl Renderer {
             }],
         });
         self.world_texture = texture;
-        self.world_view = view;
         self.world_origin = origin;
         self.world_size = size;
         true
     }
 
-    /// Upload a compact `size[0] * size[1] * size[2]` opacity block (x fastest,
-    /// then y, then z) into the world window at `origin`. Rows are padded to the
-    /// wgpu-required 256 byte alignment; out-of-window parts are clipped.
+    /// Upload a compact `size[0] * size[1] * size[2]` block of shadow opacity
+    /// (y fastest, then x, then z) into the world window at `origin`. Rows are
+    /// padded to the wgpu-required 256 byte alignment; anything outside the
+    /// window is clipped away.
     pub fn write_voxels(&mut self, origin: [i32; 3], size: [u32; 3], compact: &[u8]) {
         let Some((tex_origin, tex_size, bytes_per_row, padded)) =
             pack_voxel_region(origin, size, self.world_origin, self.world_size, compact)
@@ -1292,11 +1195,7 @@ impl Renderer {
                 index_count: data.indices.len() as u32,
             })
         };
-        let entry = self
-            .store
-            .sections
-            .entry(pos)
-            .or_insert_with(SectionBuffers::default);
+        let entry = self.store.sections.entry(pos).or_default();
         entry.opaque = to_buffers(&mesh.opaque);
         entry.transparent = to_buffers(&mesh.transparent);
         if entry.opaque.is_none() && entry.transparent.is_none() {
@@ -1324,6 +1223,44 @@ impl Renderer {
 
     pub fn drawn_sections(&self) -> usize {
         self.drawn_sections
+    }
+
+    /// Frustum-cull the section store once per frame.
+    ///
+    /// Opaque sections come back sorted near to far, which is what makes the
+    /// depth prepass effective: the closest surfaces claim the depth buffer
+    /// first and everything behind them is rejected before it is shaded. Water
+    /// comes back far to near, because alpha blending is order dependent.
+    fn visible_sections(
+        &self,
+        frustum: &Frustum,
+        eye: Vec3,
+    ) -> (Vec<(f32, &SectionBuffers)>, Vec<(f32, &SectionBuffers)>) {
+        let mut opaque = Vec::new();
+        let mut transparent = Vec::new();
+        for (pos, buffers) in self.store.sections.iter() {
+            let block_origin = pos.block_origin();
+            let min = Vec3::new(
+                block_origin.x as f32,
+                block_origin.y as f32,
+                block_origin.z as f32,
+            );
+            let max = min + Vec3::splat(SECTION_SIZE as f32);
+            if !frustum.contains_aabb(min, max) {
+                continue;
+            }
+            let center = min + Vec3::splat(SECTION_SIZE as f32 / 2.0);
+            let distance = center.distance_squared(eye);
+            if buffers.opaque.is_some() {
+                opaque.push((distance, buffers));
+            }
+            if buffers.transparent.is_some() {
+                transparent.push((distance, buffers));
+            }
+        }
+        opaque.sort_by(|a, b| a.0.total_cmp(&b.0));
+        transparent.sort_by(|a, b| b.0.total_cmp(&a.0));
+        (opaque, transparent)
     }
 
     pub fn render(&mut self, frame_params: FrameParams<'_, '_>) -> Result<(), RenderError> {
@@ -1354,9 +1291,15 @@ impl Renderer {
         };
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
         let view_proj = camera.view_proj(aspect);
+        let elapsed = self.started.elapsed().as_secs_f32();
+        // The far plane is generous on purpose; the haze has to follow where the
+        // chunks actually stop instead, or the world ends at a hard edge.
+        let fog_end = frame_params.view_distance.max(32.0);
+        let fog_start = fog_end * 0.7;
 
         let uniforms = FrameUniforms {
             view_proj: view_proj.to_cols_array_2d(),
+            inv_view_proj: view_proj.inverse().to_cols_array_2d(),
             camera: [
                 camera.position.x,
                 camera.position.y,
@@ -1369,17 +1312,35 @@ impl Renderer {
                 frame_params.sun_dir[2],
                 SUN_TRACE_DISTANCE,
             ],
-            params: [
-                if self.shadows_enabled { 1.0 } else { 0.0 },
+            sun_color: [
+                frame_params.sun_color[0],
+                frame_params.sun_color[1],
+                frame_params.sun_color[2],
                 frame_params.light_intensity,
-                frame_params.ambient,
-                if frame_params.underwater { 1.0 } else { 0.0 },
             ],
-            sky: [
-                frame_params.sky[0],
-                frame_params.sky[1],
-                frame_params.sky[2],
-                1.0,
+            sky_horizon: [
+                frame_params.sky_horizon[0],
+                frame_params.sky_horizon[1],
+                frame_params.sky_horizon[2],
+                fog_start,
+            ],
+            sky_zenith: [
+                frame_params.sky_zenith[0],
+                frame_params.sky_zenith[1],
+                frame_params.sky_zenith[2],
+                fog_end,
+            ],
+            ambient: [
+                frame_params.ambient_color[0],
+                frame_params.ambient_color[1],
+                frame_params.ambient_color[2],
+                frame_params.ambient,
+            ],
+            params: [
+                self.shadow_quality,
+                elapsed,
+                if frame_params.underwater { 1.0 } else { 0.0 },
+                frame_params.lantern.max(0.0),
             ],
             world_origin: [
                 self.world_origin[0] as f32,
@@ -1390,7 +1351,18 @@ impl Renderer {
         };
         self.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-        let frustum = Frustum::from_view_proj(&view_proj);
+        let bloom_strength = frame_params.bloom.max(0.0);
+        let post = PostUniforms {
+            params: [
+                frame_params.exposure.max(0.05),
+                bloom_strength,
+                // A non-sRGB swapchain hands us the transfer curve to apply.
+                if self.config.format.is_srgb() { 0.0 } else { 1.0 },
+                elapsed,
+            ],
+        };
+        self.queue
+            .write_buffer(&self.post_buffer, 0, bytemuck::bytes_of(&post));
         if let Some(origin) = highlight {
             self.queue.write_buffer(
                 &self.highlight_offset_buffer,
@@ -1399,7 +1371,11 @@ impl Renderer {
             );
         }
 
-        let view = surface_frame
+        let frustum = Frustum::from_view_proj(&view_proj);
+        let (opaque, transparent) = self.visible_sections(&frustum, camera.position);
+        let drawn = opaque.len();
+
+        let surface_view = surface_frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self
@@ -1407,27 +1383,13 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("lympha-frame"),
             });
-        let mut drawn = 0usize;
-        let mut transparent_visible: Vec<(f32, &SectionBuffers)> = Vec::new();
+
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("lympha-terrain-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: frame_params.sky[0] as f64,
-                            g: frame_params.sky[1] as f64,
-                            b: frame_params.sky[2] as f64,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
+                label: Some("lympha-depth-prepass"),
+                color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_view,
+                    view: &self.targets.depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -1438,43 +1400,52 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.terrain_pipeline);
-            pass.set_bind_group(0, &self.terrain_bind_group, &[]);
+            pass.set_pipeline(&self.depth_pipeline);
+            pass.set_bind_group(0, &self.frame_bg, &[]);
             pass.set_bind_group(1, &self.world_bg, &[]);
-            for (pos, buffers) in self.store.sections.iter() {
-                if buffers
-                    .opaque
-                    .as_ref()
-                    .map(|b| b.index_count == 0)
-                    .unwrap_or(true)
-                    && buffers
-                        .transparent
-                        .as_ref()
-                        .map(|b| b.index_count == 0)
-                        .unwrap_or(true)
-                {
-                    continue;
+            for (_, buffers) in &opaque {
+                if let Some(mesh) = &buffers.opaque {
+                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                    pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..1);
                 }
-                let block_origin = pos.block_origin();
-                let min = Vec3::new(
-                    block_origin.x as f32,
-                    block_origin.y as f32,
-                    block_origin.z as f32,
-                );
-                let max = min + Vec3::splat(SECTION_SIZE as f32);
-                if !frustum.contains_aabb(min, max) {
-                    continue;
-                }
-                if let Some(opaque) = &buffers.opaque {
-                    drawn += 1;
-                    pass.set_vertex_buffer(0, opaque.vertices.slice(..));
-                    pass.set_index_buffer(opaque.indices.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..opaque.index_count, 0, 0..1);
-                }
-                if let Some(_transparent) = &buffers.transparent {
-                    let center = min + Vec3::splat(SECTION_SIZE as f32 / 2.0);
-                    let distance = center.distance_squared(camera.position);
-                    transparent_visible.push((distance, buffers));
+            }
+        }
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("lympha-world-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets.hdr_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        // The sky covers every pixel, so the clear value is only
+                        // ever seen if that draw is skipped.
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.targets.depth_view,
+                    // Read-only: the prepass already the visibility.
+                    depth_ops: None,
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.frame_bg, &[]);
+            pass.set_bind_group(1, &self.world_bg, &[]);
+            pass.set_pipeline(&self.sky_pipeline);
+            pass.draw(0..3, 0..1);
+            pass.set_pipeline(&self.terrain_pipeline);
+            for (_, buffers) in &opaque {
+                if let Some(mesh) = &buffers.opaque {
+                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                    pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..1);
                 }
             }
             if highlight.is_some() {
@@ -1485,33 +1456,33 @@ impl Renderer {
                 pass.draw(0..24, 0..1);
             }
         }
-        transparent_visible.sort_by(|a, b| b.0.total_cmp(&a.0));
-        // Snapshot the opaque scene so the water pass can ray-march its own depth
-        // buffer and sample real reflected colors.
-        encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &surface_frame.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.reflection_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width: self.config.width.max(1),
-                height: self.config.height.max(1),
-                depth_or_array_layers: 1,
-            },
-        );
-        {
-            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+
+        if !transparent.is_empty() {
+            // Water samples the scene it is drawn over, which it cannot do from
+            // the target it is drawing into.
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.targets.hdr,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.targets.scene_copy,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: self.targets.width,
+                    height: self.targets.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("lympha-water-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: &self.targets.hdr_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -1520,9 +1491,7 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_view,
-                    // depth_ops: None marks the attachment read-only, which lets
-                    // SSR sample the scene depth within the same pass.
+                    view: &self.targets.depth_view,
                     depth_ops: None,
                     stencil_ops: None,
                 }),
@@ -1530,27 +1499,45 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            let mut pass = pass.forget_lifetime();
             pass.set_pipeline(&self.water_pipeline);
-            pass.set_bind_group(0, &self.terrain_bind_group, &[]);
+            pass.set_bind_group(0, &self.frame_bg, &[]);
             pass.set_bind_group(1, &self.world_bg, &[]);
-            pass.set_bind_group(2, &self.water_time_bg, &[]);
-            pass.set_bind_group(3, &self.ssr_bg, &[]);
-            for (_, buffers) in &transparent_visible {
-                if let Some(transparent) = &buffers.transparent {
-                    pass.set_vertex_buffer(0, transparent.vertices.slice(..));
-                    pass.set_index_buffer(transparent.indices.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..transparent.index_count, 0, 0..1);
+            pass.set_bind_group(2, &self.targets.scene_bg, &[]);
+            for (_, buffers) in &transparent {
+                if let Some(mesh) = &buffers.transparent {
+                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                    pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..1);
                 }
             }
         }
 
-        let elapsed = self.started.elapsed().as_secs_f32();
-        self.queue.write_buffer(
-            &self.water_time_buffer,
-            0,
-            bytemuck::bytes_of(&[elapsed, 0.0f32, 0.0, 0.0]),
-        );
+        if bloom_strength > 0.0 {
+            self.encode_bloom(&mut encoder);
+        }
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("lympha-composite-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &surface_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.composite_pipeline);
+            pass.set_bind_group(0, &self.targets.composite_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
         if let Some(frame) = ui {
             frame.layer.update_buffers(
                 &self.device,
@@ -1563,7 +1550,7 @@ impl Renderer {
                 let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("lympha-ui-pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
+                        view: &surface_view,
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
@@ -1585,14 +1572,81 @@ impl Renderer {
         self.queue.present(surface_frame);
         Ok(())
     }
+
+    /// Threshold and shrink the frame down the mip chain, then tent-filter it
+    /// back up, adding each level onto the one above. Every pass is at most half
+    /// resolution, so the whole chain costs well under one full-screen pass.
+    fn encode_bloom(&self, encoder: &mut wgpu::CommandEncoder) {
+        let mips = &self.targets.bloom;
+        if mips.is_empty() {
+            return;
+        }
+        let mut step = |label: &str,
+                        pipeline: &wgpu::RenderPipeline,
+                        source: &wgpu::BindGroup,
+                        target: &wgpu::TextureView,
+                        additive: bool| {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(label),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: if additive {
+                            wgpu::LoadOp::Load
+                        } else {
+                            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                        },
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, source, &[]);
+            pass.draw(0..3, 0..1);
+        };
+
+        step(
+            "lympha-bloom-bright",
+            &self.bloom_bright_pipeline,
+            &self.targets.hdr_source_bg,
+            &mips[0].view,
+            false,
+        );
+        for level in 1..mips.len() {
+            step(
+                "lympha-bloom-down",
+                &self.bloom_down_pipeline,
+                &mips[level - 1].source_bg,
+                &mips[level].view,
+                false,
+            );
+        }
+        for level in (1..mips.len()).rev() {
+            step(
+                "lympha-bloom-up",
+                &self.bloom_up_pipeline,
+                &mips[level].source_bg,
+                &mips[level - 1].view,
+                true,
+            );
+        }
+    }
 }
 
-/// Pack a compact voxel region (x fastest, then y, then z, relative to
-/// `origin`) into the padded buffer layout of the world opacity texture.
-/// The texture axes are (width=X, height=Z, depth=Y); buffer rows run along X
-/// with Z rows per Y layer, each row padded to the 256 byte wgpu alignment.
-/// Returns the texture-space origin, region extent, byte stride and padded
-/// buffer, or `None` when the region lies fully outside the window.
+/// Pack a compact voxel region into the padded buffer layout of the world
+/// opacity texture.
+///
+/// Input runs y fastest, then x, then z, relative to `origin`. The texture axes
+/// are (width=Y, height=X, depth=Z), so a buffer row is one vertical run of
+/// blocks; rows are padded to the 256 byte wgpu alignment. Returns the
+/// texture-space origin, the extent, the row stride and the padded buffer, or
+/// `None` when the region lies fully outside the window.
 fn pack_voxel_region(
     origin: [i32; 3],
     size: [u32; 3],
@@ -1600,81 +1654,55 @@ fn pack_voxel_region(
     window_size: [u32; 3],
     compact: &[u8],
 ) -> Option<(wgpu::Origin3d, wgpu::Extent3d, u32, Vec<u8>)> {
-    let wo = window_origin;
-    let ws = window_size;
-    let lo = [
-        (origin[0] - wo[0]).max(0),
-        (origin[1] - wo[1]).max(0),
-        (origin[2] - wo[2]).max(0),
+    // Everything below is in window-local coordinates unless named otherwise.
+    let local = [
+        origin[0] - window_origin[0],
+        origin[1] - window_origin[1],
+        origin[2] - window_origin[2],
     ];
-    let hi_x = ((origin[0] - wo[0]) + size[0] as i32).min(ws[0] as i32);
-    let hi_y = ((origin[1] - wo[1]) + size[1] as i32).min(ws[1] as i32);
-    let hi_z = ((origin[2] - wo[2]) + size[2] as i32).min(ws[2] as i32);
-    if hi_x <= lo[0] || hi_y <= lo[1] || hi_z <= lo[2] {
-        return None;
+    let mut lo = [0i32; 3];
+    let mut ext = [0usize; 3];
+    for axis in 0..3 {
+        let start = local[axis].max(0);
+        let end = (local[axis] + size[axis] as i32).min(window_size[axis] as i32);
+        if end <= start {
+            return None;
+        }
+        lo[axis] = start;
+        ext[axis] = (end - start) as usize;
     }
-    let ext = [
-        (hi_x - lo[0]) as usize,
-        (hi_y - lo[1]) as usize,
-        (hi_z - lo[2]) as usize,
-    ];
-    let bytes_per_row = round_up_256(ext[0] as u32) as usize;
-    let mut padded = vec![0u8; bytes_per_row * ext[2] * ext[1]];
-    // Clip bounds in region-local coordinates: `lo` is window-relative while
-    // `compact` is relative to `origin`.
+    // Where the clipped part starts inside `compact`, which is relative to `origin`.
     let rel = [
-        lo[0] - (origin[0] - wo[0]),
-        lo[1] - (origin[1] - wo[1]),
-        lo[2] - (origin[2] - wo[2]),
+        (lo[0] - local[0]) as usize,
+        (lo[1] - local[1]) as usize,
+        (lo[2] - local[2]) as usize,
     ];
-    for y in 0..ext[1] {
-        for z in 0..ext[2] {
-            let sy = rel[1] as usize + y;
-            let sz = rel[2] as usize + z;
-            for x in 0..ext[0] {
-                let sx = rel[0] as usize + x;
-                let src = sx + size[0] as usize * (sy + size[1] as usize * sz);
-                let dst = x + bytes_per_row * (z + ext[2] * y);
-                padded[dst] = compact[src];
-            }
+
+    let bytes_per_row = round_up_256(ext[1] as u32) as usize;
+    let mut padded = vec![0u8; bytes_per_row * ext[0] * ext[2]];
+    let stride_x = size[1] as usize;
+    let stride_z = stride_x * size[0] as usize;
+    for z in 0..ext[2] {
+        for x in 0..ext[0] {
+            let src = rel[1] + stride_x * (rel[0] + x) + stride_z * (rel[2] + z);
+            let dst = bytes_per_row * (x + ext[0] * z);
+            padded[dst..dst + ext[1]].copy_from_slice(&compact[src..src + ext[1]]);
         }
     }
     Some((
         wgpu::Origin3d {
-            x: lo[0] as u32,
-            y: lo[2] as u32,
-            z: lo[1] as u32,
+            x: lo[1] as u32,
+            y: lo[0] as u32,
+            z: lo[2] as u32,
         },
         wgpu::Extent3d {
-            width: ext[0] as u32,
-            height: ext[2] as u32,
-            depth_or_array_layers: ext[1] as u32,
+            width: ext[1] as u32,
+            height: ext[0] as u32,
+            depth_or_array_layers: ext[2] as u32,
         },
         bytes_per_row as u32,
         padded,
     ))
-}
-/// Depth32Float so the water pass can sample the scene depth for SSR.
-fn create_depth_target(    device: &wgpu::Device,
-    width: u32,
-    height: u32,
-) -> (wgpu::Texture, wgpu::TextureView) {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("lympha-depth"),
-        size: wgpu::Extent3d {
-            width: width.max(1),
-            height: height.max(1),
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: DEPTH_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    (texture, view)
 }
 
 fn round_up_256(v: u32) -> u32 {
@@ -1684,10 +1712,38 @@ fn round_up_256(v: u32) -> u32 {
 mod tests {
     use super::*;
 
+    /// Parses and validates every shader the renderer builds.
+    ///
+    /// Pipeline creation is the only other place WGSL is checked, and that needs
+    /// a window and an adapter. This runs anywhere and reports the exact line.
     #[test]
-    fn voxel_region_lands_on_texture_xyz_axes() {
-        // Window 8x8x8 at origin 0; a 2x3x4 region at (1, 2, 3) filled with a
-        // unique byte per voxel. Texture axes are (X, Z, Y).
+    fn every_shader_is_valid_wgsl() {
+        let shaders = [
+            ("terrain", world_shader(TERRAIN_WGSL)),
+            ("sky", world_shader(SKY_WGSL)),
+            ("water", world_shader(WATER_WGSL)),
+            ("highlight", HIGHLIGHT_WGSL.to_string()),
+            ("post", POST_WGSL.to_string()),
+        ];
+        for (name, source) in shaders {
+            let module = match naga::front::wgsl::parse_str(&source) {
+                Ok(module) => module,
+                Err(error) => panic!("{name}: {}", error.emit_to_string(&source)),
+            };
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            );
+            if let Err(error) = validator.validate(&module) {
+                panic!("{name}: {}", error.emit_to_string(&source));
+            }
+        }
+    }
+
+    #[test]
+    fn voxel_region_lands_on_texture_yxz_axes() {
+        // Window 8x8x8 at the origin; a 2x3x4 region at (1, 2, 3) filled with a
+        // unique byte per voxel. Compact input runs y fastest, then x, then z.
         let size = [2u32, 3, 4];
         let mut compact = vec![0u8; 2 * 3 * 4];
         for (i, byte) in compact.iter_mut().enumerate() {
@@ -1695,21 +1751,22 @@ mod tests {
         }
         let (origin, extent, stride, padded) =
             pack_voxel_region([1, 2, 3], size, [0, 0, 0], [8, 8, 8], &compact).unwrap();
-        assert_eq!((origin.x, origin.y, origin.z), (1, 3, 2), "texture axes (X, Z, Y)");
-        assert_eq!(extent.width, 2);
-        assert_eq!(extent.height, 4, "texture height axis is world Z");
-        assert_eq!(extent.depth_or_array_layers, 3, "texture depth axis is world Y");
+        assert_eq!(
+            (origin.x, origin.y, origin.z),
+            (2, 1, 3),
+            "texture axes are (Y, X, Z)"
+        );
+        assert_eq!(extent.width, 3, "texture width axis is world Y");
+        assert_eq!(extent.height, 2, "texture height axis is world X");
+        assert_eq!(extent.depth_or_array_layers, 4, "texture depth axis is world Z");
         assert_eq!(stride, 256, "rows padded to the wgpu alignment");
-        assert_eq!(padded.len(), 256 * 4 * 3);
+        assert_eq!(padded.len(), 256 * 2 * 4);
 
-        // The buffer is region-local: compact index (x + 2*(y + 3*z)) lands at
-        // padded[x + 256*(z + 4*y)] while the texture origin places it at
-        // texel (1+x, 3+z, 2+y).
-        for y in 0..3usize {
-            for z in 0..4usize {
-                for x in 0..2usize {
-                    let src = x + 2 * (y + 3 * z);
-                    let dst = x + 256 * (z + 4 * y);
+        for z in 0..4usize {
+            for x in 0..2usize {
+                for y in 0..3usize {
+                    let src = y + 3 * (x + 2 * z);
+                    let dst = y + 256 * (x + 2 * z);
                     assert_eq!(padded[dst], compact[src], "voxel ({x},{y},{z})");
                 }
             }
@@ -1725,15 +1782,17 @@ mod tests {
 
     #[test]
     fn voxel_region_negative_window_clips() {
-        // Column partially left of the window: only the inside part is packed.
+        // A column that hangs off the left edge: only the part inside is packed.
+        // Region is 4 wide in X and 2 tall in Y, y fastest.
         let size = [4u32, 2, 1];
         let compact = [1u8, 2, 3, 4, 5, 6, 7, 8];
-        let (_, extent, _, padded) =
+        let (origin, extent, stride, padded) =
             pack_voxel_region([-6, 0, 0], size, [-4, 0, 0], [8, 8, 8], &compact).unwrap();
-        assert_eq!(extent.width, 2, "only x -2..0 is inside the window");
-        assert_eq!(padded[0], 3, "first inside voxel is compact x=2");
-        assert_eq!(padded[1], 4);
-        assert_eq!(padded[256], 7);
-        assert_eq!(padded[257], 8);
+        assert_eq!(extent.height, 2, "only x -2..0 is inside the window");
+        assert_eq!(origin.y, 0, "clipped region starts at the window edge");
+        assert_eq!(padded[0], 5, "first inside voxel is compact x=2, y=0");
+        assert_eq!(padded[1], 6);
+        assert_eq!(padded[stride as usize], 7, "next X row is compact x=3");
+        assert_eq!(padded[stride as usize + 1], 8);
     }
 }

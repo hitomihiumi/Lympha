@@ -92,6 +92,12 @@ impl BlockBox {
     }
 
     pub const FULL: BlockBox = BlockBox::new([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+
+    /// Fraction of its block cell this box fills, 0.0 to 1.0.
+    pub fn volume(&self) -> f32 {
+        let extent = |axis: usize| (self.to[axis] - self.from[axis]).clamp(0.0, 1.0);
+        extent(0) * extent(1) * extent(2)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +143,35 @@ pub struct BlockDef {
 }
 
 impl BlockDef {
+    /// How much of a sun ray this block swallows, 0 (clear) to 255 (solid).
+    ///
+    /// Derived from the shape a block already declares, so a block a mod adds
+    /// casts a sensible shadow without having to say anything extra. A solid
+    /// cube stops the ray outright; a transparent layer such as water only
+    /// tints it; a cross-shaped plant is nearly invisible to the sun; and a
+    /// partial box shape blocks in proportion to how much of its cell it fills.
+    pub fn shadow_opacity(&self) -> u8 {
+        if self.id.is_air() {
+            return 0;
+        }
+        if self.opaque {
+            return 255;
+        }
+        match &self.model {
+            BlockModel::Cross(_) => 26,
+            BlockModel::Boxes(boxes) => {
+                let filled: f32 = boxes.iter().map(|(shape, _)| shape.volume()).sum();
+                (filled.clamp(0.0, 1.0) * 235.0) as u8
+            }
+            BlockModel::Cube => match self.render_layer {
+                RenderLayer::Transparent => 46,
+                // A full cube that is still not opaque is foliage: light leaks
+                // between the leaves, but a canopy of it does shade the ground.
+                RenderLayer::Opaque => 176,
+            },
+        }
+    }
+
     pub fn new(
         id: u16,
         name: impl Into<String>,
@@ -289,6 +324,14 @@ impl BlockRegistry {
         self.defs[id.0 as usize].opaque
     }
 
+    /// Shadow opacity of every registered block, indexed by id.
+    ///
+    /// Built once and handed to the renderer's voxel upload, which touches
+    /// every block of a chunk column and cannot afford a lookup per voxel.
+    pub fn shadow_opacity_table(&self) -> Vec<u8> {
+        self.defs.iter().map(BlockDef::shadow_opacity).collect()
+    }
+
     #[inline]
     pub fn texture(&self, id: BlockId, face: Face) -> TileId {
         self.defs[id.0 as usize].textures[face as usize]
@@ -302,6 +345,31 @@ impl BlockRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shadow_opacity_follows_the_shape_a_block_declares() {
+        let registry = BlockRegistry::builtin();
+        let opacity = |name: &str| {
+            registry.def(registry.by_name(name).unwrap()).shadow_opacity()
+        };
+        assert_eq!(opacity("air"), 0, "air stops nothing");
+        assert_eq!(opacity("stone"), 255, "a solid cube stops everything");
+        let leaves = opacity("leaves");
+        let water = opacity("water");
+        let grass = opacity("tall_grass");
+        let slab = opacity("slab_stone");
+        let fence = opacity("fence_wood");
+        // Thin shapes barely shade; a leaf canopy shades a lot but never fully.
+        assert!(
+            grass < slab && fence < slab && water < slab && slab < leaves && leaves < 255,
+            "expected the thin shapes under a slab, and a slab under leaves, got              grass={grass} water={water} fence={fence} slab={slab} leaves={leaves}"
+        );
+        assert_eq!(
+            registry.shadow_opacity_table().len(),
+            registry.len(),
+            "the table covers every registered block"
+        );
+    }
 
     #[test]
     fn builtin_registry_resolves_names() {

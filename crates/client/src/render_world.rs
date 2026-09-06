@@ -12,7 +12,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// How many chunk columns are uploaded into the GPU opacity window per frame.
-const RT_UPLOAD_BUDGET: usize = 24;
+///
+/// A column is now the full 16x16 footprint rather than a single slice, so the
+/// same budget would move sixteen times the bytes. Kept low deliberately: a
+/// refill only happens when the window recenters, and spreading it over a few
+/// more frames is invisible next to a hitch.
+const RT_UPLOAD_BUDGET: usize = 6;
 /// Extra chunks added on every side of the view radius so the sun rays of
 /// edge-of-view geometry still have voxels to traverse.
 const RT_MARGIN_CHUNKS: i32 = 2;
@@ -230,6 +235,8 @@ pub struct RenderWorld {
     pending_chunks: HashSet<ChunkPos>,
     tops: HashMap<ChunkPos, ColumnTops>,
     emitters: HashMap<ChunkPos, Vec<Emitter>>,
+    /// Shadow opacity per block id, so the voxel upload never touches the registry.
+    shadow_opacity: Vec<u8>,
     rt_origin: [i32; 3],
     rt_size: [u32; 3],
     rt_pending: BTreeSet<ChunkPos>,
@@ -242,6 +249,7 @@ impl RenderWorld {
         let (results_tx, results_rx) = crossbeam_channel::unbounded();
         Self {
             world: World::new(height),
+            shadow_opacity: registry.shadow_opacity_table(),
             registry,
             height,
             dirty: HashSet::new(),
@@ -425,26 +433,51 @@ impl RenderWorld {
     }
 
     pub fn is_opaque_voxel(&self, pos: BlockPos) -> bool {
-        self.registry
-            .is_opaque(BlockId(self.world.get_block(pos)))
+        self.registry.is_opaque(BlockId(self.world.get_block(pos)))
     }
 
-    /// Opacity bytes for one chunk column in the compact `x + 16*y` layout used by
-    /// `Renderer::write_voxels` for a `[16, 256, 1]` region.
-    fn rt_pack_column(&self, pos: ChunkPos) -> Option<Box<[u8; 4096]>> {
+    /// Shadow opacity of a single block, for the one-voxel GPU update that
+    /// follows a placement or a break.
+    pub fn shadow_opacity_at(&self, pos: BlockPos) -> u8 {
+        let block = self.world.get_block(pos) as usize;
+        self.shadow_opacity.get(block).copied().unwrap_or(255)
+    }
+
+    /// Shadow opacity for a whole chunk column, in the `y + height * (x + 16 * z)`
+    /// layout `Renderer::write_voxels` expects for a `[16, height, 16]` region.
+    ///
+    /// Y runs fastest because that is the axis the GPU texture stores as rows:
+    /// each column of blocks is one contiguous, already aligned row.
+    fn rt_pack_column(&self, pos: ChunkPos) -> Option<Vec<u8>> {
         let chunk = self.world.column(pos)?;
-        let origin = pos.block_origin();
-        let mut packed = Box::new([0u8; 4096]);
         let height = self.height.blocks() as usize;
-        for y in 0..height {
-            for x in 0..SECTION_SIZE {
-                let id = chunk.get_block(BlockPos::new(
-                    origin.x + x as i32,
-                    y as i32,
-                    origin.z,
-                ));
-                if self.registry.is_opaque(BlockId(id)) {
-                    packed[x as usize + SECTION_SIZE as usize * y] = 1;
+        let side = SECTION_SIZE as usize;
+        let mut packed = vec![0u8; side * height * side];
+        // Sections are walked directly rather than through `get_block`: this runs
+        // over every block of the column, and an all-air section is most of them.
+        for (sy, section) in chunk.sections.iter().enumerate() {
+            if section.is_empty() {
+                continue;
+            }
+            let blocks = section.blocks();
+            for ly in 0..side {
+                let y = sy * side + ly;
+                if y >= height {
+                    break;
+                }
+                for z in 0..side {
+                    for x in 0..side {
+                        let block = blocks[(ly << 8) | (z << 4) | x];
+                        if block == 0 {
+                            continue;
+                        }
+                        let opacity = self
+                            .shadow_opacity
+                            .get(block as usize)
+                            .copied()
+                            .unwrap_or(255);
+                        packed[y + height * (x + side * z)] = opacity;
+                    }
                 }
             }
         }
@@ -506,8 +539,8 @@ impl RenderWorld {
             };
             renderer.write_voxels(
                 [origin.x, 0, origin.z],
-                [SECTION_SIZE as u32, self.rt_size[1], 1],
-                packed.as_slice(),
+                [SECTION_SIZE as u32, self.rt_size[1], SECTION_SIZE as u32],
+                &packed,
             );
             uploaded += 1;
         }
@@ -755,7 +788,7 @@ mod tests {
         let mut lit = false;
         while std::time::Instant::now() < deadline && !lit {
             for (_, mesh) in world.drain_mesh_results() {
-                lit |= mesh.opaque.vertices.iter().any(|v| v.block_light > 0.0);
+                lit |= mesh.opaque.vertices.iter().any(|v| v.block_light() > 0.0);
             }
             if !lit {
                 std::thread::sleep(std::time::Duration::from_millis(25));

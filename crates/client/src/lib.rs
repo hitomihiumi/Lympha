@@ -1,4 +1,5 @@
 pub mod render_world;
+pub mod ui;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -17,6 +18,7 @@ use lympha_render::{Renderer, UiFrame, UiLayer};
 use lympha_world::block::BlockRegistry;
 use lympha_world::{BlockPos, WorldHeight};
 use render_world::RenderWorld;
+use ui::{Screen, Settings, StatsSnapshot, UiAction, UiState};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -32,54 +34,11 @@ const JUMP_SPEED: f32 = 8.4;
 const TERMINAL_VELOCITY: f32 = 60.0;
 const EYE_HEIGHT: f32 = 1.62;
 const REACH: f32 = 5.0;
-const HOTBAR: [&str; 9] = [
-    "stone",
-    "dirt",
-    "grass",
-    "sand",
-    "snow",
-    "slab_stone",
-    "fence_wood",
-    "tall_grass",
-    "glowstone",
-];
 const PLAYER_SPAWN: Vec3 = Vec3::new(8.5, 200.0, 8.5);
-
-#[derive(Debug, Clone)]
-struct Settings {
-    captured: bool,
-    render_distance: i32,
-    fov: f32,
-    vsync: bool,
-    shadows: bool,
-    sensitivity: f32,
-    walk_speed: f32,
-    fly_speed: f32,
-    boost: f32,
-    flying: bool,
-    tick_rate: u32,
-    hotbar_index: usize,
-}
 
 struct Player {
     body: lympha_phys::KinematicBody,
     on_ground: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct StatsSnapshot {
-    fps: f32,
-    tps: f32,
-    tick: u64,
-    chunks: usize,
-    pending: usize,
-    sections: usize,
-    drawn: usize,
-    position: [f32; 3],
-    yaw_degrees: f32,
-    pitch_degrees: f32,
-    seed: u64,
-    world_height: u32,
 }
 
 pub struct Client {
@@ -88,8 +47,14 @@ pub struct Client {
     world_seed: u64,
     world_height_blocks: u32,
     settings: Settings,
-    sent_tick_rate: u32,
-    hotbar_ids: [u16; HOTBAR.len()],
+    /// Interface state: open screens, inventory, theme.
+    ui: UiState,
+    /// Block icons for the interface; ready once the egui context exists.
+    icons: Option<ui::BlockIcons>,
+    /// Block registry, shared with the world and read by the interface.
+    registry: Arc<BlockRegistry>,
+    /// Mouse grabbed by the world. Derived from the screen stack every frame.
+    captured: bool,
     water_id: u16,
     to_server: Sender<ClientMessage>,
     from_server: Receiver<ServerMessage>,
@@ -161,27 +126,8 @@ impl Client {
             tracing::warn!(height = config.world.height, "invalid world height, using 256");
             WorldHeight::new(256).unwrap()
         });
-        let settings = Settings {
-            captured: false,
-            render_distance: config.render_distance.clamp(2, 16) as i32,
-            fov: 70.0,
-            vsync: config.window.vsync,
-            shadows: true,
-            sensitivity: 1.0,
-            walk_speed: 4.3,
-            fly_speed: 24.0,
-            boost: 3.0,
-            flying: false,
-            tick_rate: config.tick_rate,
-            hotbar_index: 0,
-        };
-        let hotbar_ids = {
-            let mut ids = [0u16; HOTBAR.len()];
-            for (slot, name) in HOTBAR.iter().enumerate() {
-                ids[slot] = registry.by_name(name).map_or(0, |id| id.0);
-            }
-            ids
-        };
+        let settings = Settings::from_config(&config);
+        let ui = UiState::new(&registry, settings.tick_rate);
         let water_id = registry.by_name("water").map_or(u16::MAX, |id| id.0);
         let auto_dig_at_ms = std::env::var("LYMPHA_AUTO_DIG_MS")
             .ok()
@@ -191,10 +137,12 @@ impl Client {
             window_size: (config.window.width, config.window.height),
             world_seed: config.world.seed,
             world_height_blocks: height.blocks(),
-            sent_tick_rate: settings.tick_rate,
-            hotbar_ids,
             water_id,
             settings,
+            ui,
+            icons: None,
+            registry: Arc::clone(&registry),
+            captured: false,
             to_server,
             from_server,
             started: Instant::now(),
@@ -255,8 +203,8 @@ impl Client {
                     tracing::info!(x = pos.x, y = pos.y, z = pos.z, block, "block update applied");
                     self.render_world.set_block(pos, block);
                     if let Some(renderer) = &mut self.renderer {
-                        let opaque = self.render_world.is_opaque_voxel(pos) as u8;
-                        renderer.write_voxels([pos.x, pos.y, pos.z], [1, 1, 1], &[opaque]);
+                        let opacity = self.render_world.shadow_opacity_at(pos);
+                        renderer.write_voxels([pos.x, pos.y, pos.z], [1, 1, 1], &[opacity]);
                     }
                 }
                 ServerMessage::TimeOfDay { fraction } => {
@@ -395,7 +343,7 @@ impl Client {
 
     fn stream_chunks(&mut self) {
         if let Some(renderer) = &mut self.renderer {
-            renderer.set_shadows(self.settings.shadows);
+            renderer.set_shadows(self.settings.shadows, self.settings.soft_shadows);
             let radius = self.settings.render_distance;
             self.render_world.rt_update(&self.camera, radius, renderer);
         }
@@ -435,11 +383,15 @@ impl Client {
     }
 
     fn set_captured(&mut self, captured: bool) {
-        if captured == self.settings.captured {
+        if captured == self.captured {
             return;
         }
         tracing::info!(captured, "mouse capture changed");
-        self.settings.captured = captured;
+        self.captured = captured;
+        if !captured {
+            // Keys held while a menu opens must not stay pressed underneath it.
+            self.keys.clear();
+        }
         let Some(window) = &self.window else {
             return;
         };
@@ -498,187 +450,6 @@ impl Client {
         );
     }
 
-    fn show_ui(
-        ctx: &egui::Context,
-        loc: &Localization,
-        settings: &mut Settings,
-        stats: &StatsSnapshot,
-        sent_tick_rate: &mut u32,
-        to_server: &Sender<ClientMessage>,
-    ) {
-        egui::Window::new(loc.t("ui.settings_title"))
-            .anchor(egui::Align2::LEFT_TOP, [16.0, 16.0])
-            .default_width(320.0)
-            .show(ctx, |ui| {
-                let play = !settings.captured;
-                let button = if play {
-                    egui::Button::new(loc.t("ui.play"))
-                } else {
-                    egui::Button::new(loc.t("ui.release_mouse"))
-                };
-                if ui.add_sized([ui.available_width(), 34.0], button).clicked() {
-                    settings.captured = play;
-                }
-                ui.add_space(4.0);
-
-                egui::CollapsingHeader::new(loc.t("ui.section_graphics"))
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::Slider::new(&mut settings.render_distance, 2..=16)
-                                .text(loc.t("ui.render_distance")),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut settings.fov, 30.0..=110.0)
-                                .text(loc.t("ui.fov")),
-                        );
-                        ui.checkbox(&mut settings.vsync, loc.t("ui.vsync"));
-                        ui.checkbox(&mut settings.shadows, loc.t("ui.shadows"));
-                    });
-
-                egui::CollapsingHeader::new(loc.t("ui.section_controls"))
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::Slider::new(&mut settings.sensitivity, 0.2..=5.0)
-                                .text(loc.t("ui.sensitivity")),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut settings.walk_speed, 1.0..=20.0)
-                                .text(loc.t("ui.walk_speed")),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut settings.fly_speed, 4.0..=100.0)
-                                .text(loc.t("ui.fly_speed")),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut settings.boost, 1.0..=10.0)
-                                .text(loc.t("ui.boost")),
-                        );
-                        ui.checkbox(&mut settings.flying, loc.t("ui.flight"));
-                    });
-
-                egui::CollapsingHeader::new(loc.t("ui.section_world"))
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        egui::Grid::new("world_info")
-                            .num_columns(2)
-                            .show(ui, |ui| {
-                                ui.label(loc.t("ui.seed"));
-                                ui.label(format!("{}", stats.seed));
-                                ui.end_row();
-                                ui.label(loc.t("ui.world_height"));
-                                ui.label(format!(
-                                    "{} {}",
-                                    stats.world_height,
-                                    loc.t("ui.world_blocks_suffix")
-                                ));
-                                ui.end_row();
-                            });
-                        let response = ui.add(
-                            egui::Slider::new(&mut settings.tick_rate, 1..=120)
-                                .text(loc.t("ui.tick_rate")),
-                        );
-                        let committed =
-                            response.drag_stopped() || (response.changed() && !response.dragged());
-                        if committed && settings.tick_rate != *sent_tick_rate {
-                            *sent_tick_rate = settings.tick_rate;
-                            let _ = to_server.send(ClientMessage::SetTickRate {
-                                tps: settings.tick_rate,
-                            });
-                        }
-                    });
-
-                egui::CollapsingHeader::new(loc.t("ui.section_stats")).show(ui, |ui| {
-                    egui::Grid::new("stats_grid")
-                        .num_columns(2)
-                        .show(ui, |ui| {
-                            ui.monospace(loc.t("ui.stat_fps"));
-                            ui.monospace(format!("{:.0}", stats.fps));
-                            ui.end_row();
-                            ui.monospace(loc.t("ui.stat_tps"));
-                            ui.monospace(format!("{:.1}", stats.tps));
-                            ui.end_row();
-                            ui.monospace(loc.t("ui.stat_tick"));
-                            ui.monospace(format!("{}", stats.tick));
-                            ui.end_row();
-                            ui.monospace(loc.t("ui.stat_chunks"));
-                            ui.monospace(format!(
-                                "{} ({} {})",
-                                stats.chunks,
-                                stats.pending,
-                                loc.t("ui.stat_pending_suffix")
-                            ));
-                            ui.end_row();
-                            ui.monospace(loc.t("ui.stat_sections"));
-                            ui.monospace(format!(
-                                "{} ({} {})",
-                                stats.sections,
-                                loc.t("ui.stat_visible_prefix"),
-                                stats.drawn
-                            ));
-                            ui.end_row();
-                            ui.monospace(loc.t("ui.stat_position"));
-                            ui.monospace(format!(
-                                "{:.0}, {:.0}, {:.0}",
-                                stats.position[0], stats.position[1], stats.position[2]
-                            ));
-                            ui.end_row();
-                            ui.monospace(loc.t("ui.stat_look"));
-                            ui.monospace(format!(
-                                "yaw {:.1}\u{00b0}  pitch {:.1}\u{00b0}",
-                                stats.yaw_degrees, stats.pitch_degrees
-                            ));
-                            ui.end_row();
-                        });
-                });
-
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new(loc.t("ui.esc_hint")).weak());
-            });
-
-            egui::Area::new(egui::Id::new("hotbar"))
-                .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -16.0])
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        for (slot, name) in HOTBAR.iter().enumerate() {
-                            let selected = slot == settings.hotbar_index;
-                            let label =
-                                format!("{}\n{}", slot + 1, loc.t(&format!("blocks.{name}")));
-                            let mut button = egui::Button::new(egui::RichText::new(label).small());
-                            if selected {
-                                button = button.fill(egui::Color32::from_rgb(96, 160, 90));
-                            }
-                            if ui.add_sized([74.0, 44.0], button).clicked() {
-                                settings.hotbar_index = slot;
-                            }
-                        }
-                    });
-                });
-
-            if settings.captured {
-                let painter = ctx.layer_painter(egui::LayerId::new(
-                    egui::Order::Middle,
-                    egui::Id::new("crosshair"),
-                ));
-                let center = ctx
-                    .input(|input| input.raw.screen_rect.map(|rect| rect.center()))
-                    .unwrap_or(egui::Pos2::ZERO);
-                let size = 8.0;
-                let stroke = egui::Stroke::new(
-                    1.5,
-                    egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210),
-                );
-                painter.line_segment(
-                    [center - egui::vec2(size, 0.0), center + egui::vec2(size, 0.0)],
-                    stroke,
-                );
-                painter.line_segment(
-                    [center - egui::vec2(0.0, size), center + egui::vec2(0.0, size)],
-                    stroke,
-                );
-            }
-    }
     fn shutdown(&mut self, event_loop: &ActiveEventLoop) {
         tracing::info!("client requested shutdown");
         let _ = self.to_server.send(ClientMessage::Shutdown);
@@ -720,7 +491,12 @@ impl ApplicationHandler for Client {
             None,
             None,
         );
-        tracing::info!("client window, renderer and ui ready");
+        self.ui.theme.apply(&self.egui_ctx);
+        self.icons = self
+            .atlas_rgba
+            .as_deref()
+            .and_then(|rgba| ui::BlockIcons::new(&self.egui_ctx, rgba));
+        tracing::info!(icons = self.icons.is_some(), "client window, renderer and ui ready");
         self.window = Some(window);
         self.renderer = Some(renderer);
         self.ui_layer = Some(ui_layer);
@@ -740,7 +516,7 @@ impl ApplicationHandler for Client {
         }
         if let WindowEvent::MouseInput { state: ElementState::Pressed, .. } = &event {
             tracing::debug!(
-                captured = self.settings.captured,
+                captured = self.captured,
                 egui_consumed,
                 "mouse press received"
             );
@@ -748,18 +524,21 @@ impl ApplicationHandler for Client {
         match event {
             WindowEvent::CloseRequested => self.shutdown(event_loop),
             WindowEvent::Focused(false) => {
-                self.set_captured(false);
                 self.keys.clear();
+                if self.ui.is_gameplay() {
+                    self.ui.push(Screen::Pause);
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => match event.state {
                 ElementState::Pressed => {
+                    // Esc is forwarded only from gameplay: while a screen is open
+                    // the modal consumes Esc itself, and handling it here too
+                    // would close two levels at once.
                     if event.logical_key == Key::Named(NamedKey::Escape) {
-                        if self.settings.captured {
-                            self.set_captured(false);
-                        } else {
-                            self.shutdown(event_loop);
+                        if self.ui.is_gameplay() {
+                            self.ui.on_escape();
                         }
-                    } else {
+                    } else if !egui_consumed {
                         let hotbar_slot = match event.physical_key {
                             PhysicalKey::Code(KeyCode::Digit1) => Some(0),
                             PhysicalKey::Code(KeyCode::Digit2) => Some(1),
@@ -773,9 +552,22 @@ impl ApplicationHandler for Client {
                             _ => None,
                         };
                         if let Some(slot) = hotbar_slot {
-                            self.settings.hotbar_index = slot;
-                        } else if !egui_consumed {
-                            self.keys.insert(event.physical_key);
+                            self.ui.inventory.select(slot);
+                        } else {
+                            match event.physical_key {
+                                PhysicalKey::Code(KeyCode::KeyE) => {
+                                    self.ui.toggle(Screen::Inventory);
+                                }
+                                PhysicalKey::Code(KeyCode::F3) => {
+                                    self.ui.show_debug = !self.ui.show_debug;
+                                }
+                                // Movement keys reach the world only when no screen
+                                // is open, or the player walks around behind a menu.
+                                _ if self.ui.is_gameplay() => {
+                                    self.keys.insert(event.physical_key);
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -784,7 +576,7 @@ impl ApplicationHandler for Client {
                 }
             },
             WindowEvent::MouseInput { button, state: ElementState::Pressed, .. } => {
-                if self.settings.captured {
+                if self.captured {
                     let Some(hit) = self.current_hit else {
                         return;
                     };
@@ -796,7 +588,7 @@ impl ApplicationHandler for Client {
                             });
                         }
                         MouseButton::Right => {
-                            let block = self.hotbar_ids[self.settings.hotbar_index];
+                            let block = self.ui.inventory.selected_block();
                             if block != 0 && !self.player.body.intersects_block(hit.adjacent) {
                                 let _ = self.to_server.send(ClientMessage::SetBlock {
                                     pos: hit.adjacent,
@@ -806,12 +598,26 @@ impl ApplicationHandler for Client {
                         }
                         _ => {}
                     }
-                } else if !egui_consumed {
+                } else if !egui_consumed && self.ui.is_gameplay() {
                     self.set_captured(true);
                 }
             }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if self.captured {
+                    let steps = match delta {
+                        winit::event::MouseScrollDelta::LineDelta(_, y) => -y,
+                        winit::event::MouseScrollDelta::PixelDelta(pos) => {
+                            -(pos.y as f32) / 40.0
+                        }
+                    };
+                    let steps = steps.round() as i32;
+                    if steps != 0 {
+                        self.ui.inventory.cycle(steps);
+                    }
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
-                if self.settings.captured {
+                if self.captured {
                     if let Some(window) = &self.window {
                         let size = window.inner_size();
                         let center_x = (size.width / 2) as f64;
@@ -879,17 +685,23 @@ impl ApplicationHandler for Client {
                 }
 
                 let raw_input = egui_state.take_egui_input(&window);
+                let ui_state = &mut self.ui;
+                let icons = self.icons.as_ref();
+                let registry = self.registry.as_ref();
+                let loc = self.loc.as_ref();
+                let to_server = &self.to_server;
+                let settings = &mut self.settings;
                 let mut full_output = self.egui_ctx.run_ui(raw_input, |ui| {
-                    Self::show_ui(
-                        ui.ctx(),
-                        &self.loc,
-                        &mut self.settings,
-                        &snapshot,
-                        &mut self.sent_tick_rate,
-                        &self.to_server,
-                    );
+                    let cx = ui::UiContext {
+                        loc,
+                        registry,
+                        icons,
+                        stats: &snapshot,
+                        to_server,
+                    };
+                    ui::draw(ui, &cx, ui_state, settings);
                 });
-                if self.settings.captured {
+                if self.captured {
                     full_output.platform_output.cursor_image =
                         Some(self.transparent_cursor.clone());
                 }
@@ -934,7 +746,10 @@ impl ApplicationHandler for Client {
                     camera: &self.camera,
                     ui: Some(ui_frame),
                     highlight,
-                    sky: daylight.sky,
+                    sky_horizon: daylight.sky,
+                    sky_zenith: daylight.zenith,
+                    sun_color: daylight.sun_color,
+                    ambient_color: daylight.ambient_color,
                     sun_dir: [
                         daylight.sun_dir.x,
                         daylight.sun_dir.y,
@@ -943,9 +758,29 @@ impl ApplicationHandler for Client {
                     light_intensity: daylight.intensity,
                     ambient: daylight.ambient,
                     underwater,
+                    exposure: self.settings.exposure,
+                    lantern: self.settings.lantern,
+                    bloom: if self.settings.bloom { 0.55 } else { 0.0 },
+                    view_distance: (self.settings.render_distance
+                        * lympha_world::SECTION_SIZE as i32)
+                        as f32,
                 };
                 if let Err(error) = renderer.render(frame) {
                     tracing::error!(%error, "render failed");
+                }
+
+                // The mouse follows the screen stack: no screens means gameplay.
+                let wants_capture = self.ui.is_gameplay();
+                self.set_captured(wants_capture);
+                let mut quit = false;
+                for action in self.ui.take_actions() {
+                    match action {
+                        UiAction::Quit => quit = true,
+                    }
+                }
+                if quit {
+                    self.shutdown(event_loop);
+                    return;
                 }
 
                 self.frames += 1;

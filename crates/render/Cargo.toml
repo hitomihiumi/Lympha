@@ -18,3 +18,8 @@ thiserror.workspace = true
 tracing.workspace = true
 wgpu.workspace = true
 winit.workspace = true
+
+[dev-dependencies]
+# Validates the WGSL without a GPU, so a broken shader fails in `cargo test`
+# instead of at the first frame on someone else's machine.
+naga = { version = "30", features = ["wgsl-in"] }

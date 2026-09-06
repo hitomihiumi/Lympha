@@ -1377,6 +1377,7 @@ dependencies = [
  "image",
  "lympha-mesh",
  "lympha-world",
+ "naga",
  "pollster",
  "thiserror 2.0.20",
  "tracing",

@@ -59,16 +59,71 @@ impl SectionLight {
     }
 }
 
+/// Normal code stored in [`BlockVertex`] for cross-shaped blocks.
+///
+/// Grass tufts and flowers have no meaningful face normal, so they get their own
+/// code and the shader lights them from every direction instead.
+pub const NORMAL_FOLIAGE: u32 = 6;
+
+/// One mesh vertex, packed into 24 bytes.
+///
+/// Ambient occlusion, sky light, block light, the face normal and the emissive
+/// level all live in a single `u32`. Eight bits each is more than the light
+/// engine can distinguish (levels only go up to 15), and the smaller stride
+/// matters: a loaded world is millions of these, and the vertex fetch is read
+/// once per pixel drawn.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct BlockVertex {
     pub position: [f32; 3],
     pub uv: [f32; 2],
-    pub ao: f32,
-    pub shade: f32,
-    pub emissive: f32,
-    pub sky_light: f32,
-    pub block_light: f32,
+    /// `ao:8 | sky:8 | block:8 | normal:3 | emissive:5`, least significant first.
+    pub packed: u32,
+}
+
+impl BlockVertex {
+    pub fn new(
+        position: [f32; 3],
+        uv: [f32; 2],
+        ao: f32,
+        sky_light: f32,
+        block_light: f32,
+        normal: u32,
+        emissive: f32,
+    ) -> Self {
+        let unorm = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        let packed = unorm(ao)
+            | (unorm(sky_light) << 8)
+            | (unorm(block_light) << 16)
+            | ((normal & 0x7) << 24)
+            | (((emissive.clamp(0.0, 1.0) * 31.0 + 0.5) as u32 & 0x1f) << 27);
+        Self {
+            position,
+            uv,
+            packed,
+        }
+    }
+
+    pub fn ao(&self) -> f32 {
+        (self.packed & 0xff) as f32 / 255.0
+    }
+
+    pub fn sky_light(&self) -> f32 {
+        ((self.packed >> 8) & 0xff) as f32 / 255.0
+    }
+
+    pub fn block_light(&self) -> f32 {
+        ((self.packed >> 16) & 0xff) as f32 / 255.0
+    }
+
+    /// Face index as in [`Face`], or [`NORMAL_FOLIAGE`].
+    pub fn normal(&self) -> u32 {
+        (self.packed >> 24) & 0x7
+    }
+
+    pub fn emissive(&self) -> f32 {
+        ((self.packed >> 27) & 0x1f) as f32 / 31.0
+    }
 }
 
 #[derive(Default)]
@@ -88,7 +143,7 @@ impl MeshData {
         corners: [[f32; 3]; 4],
         uvs: [[f32; 2]; 4],
         ao: [f32; 4],
-        shade: f32,
+        normal: u32,
         emissive: f32,
         sky: [f32; 4],
         block: [f32; 4],
@@ -96,15 +151,15 @@ impl MeshData {
     ) {
         let base = self.vertices.len() as u32;
         for corner in 0..4 {
-            self.vertices.push(BlockVertex {
-                position: corners[corner],
-                uv: uvs[corner],
-                ao: ao[corner],
-                shade,
+            self.vertices.push(BlockVertex::new(
+                corners[corner],
+                uvs[corner],
+                ao[corner],
+                sky[corner],
+                block[corner],
+                normal,
                 emissive,
-                sky_light: sky[corner],
-                block_light: block[corner],
-            });
+            ));
         }
         if flip {
             self.indices.extend_from_slice(&[
@@ -182,7 +237,6 @@ const FACE_UVS: [[[f32; 2]; 4]; FACE_COUNT] = [
     [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
 ];
 
-const FACE_SHADE: [f32; FACE_COUNT] = [0.72, 0.72, 1.0, 0.5, 0.84, 0.84];
 const AO_LEVELS: [f32; 4] = [0.5, 0.7, 0.87, 1.0];
 
 fn tangent_axes(face: Face) -> (usize, usize) {
@@ -508,7 +562,6 @@ fn emit_face_generic(
         sky_light = [sky; 4];
         block_light = [torch; 4];
     }
-    let shade = FACE_SHADE[face as usize];
     let emissive = registry.def(block).emissive;
     let bucket = if transparent {
         &mut mesh.transparent
@@ -531,7 +584,7 @@ fn emit_face_generic(
         corners,
         uvs,
         ao_factors,
-        shade,
+        face as u32,
         emissive,
         sky_light,
         block_light,
@@ -587,11 +640,11 @@ fn emit_cross(
         ];
         let lights = [face_light; 4];
         mesh.opaque
-            .push_quad(front, uvs, lights, 0.95, emissive, sky, torch, false);
+            .push_quad(front, uvs, lights, NORMAL_FOLIAGE, emissive, sky, torch, false);
         let back = [front[1], front[0], front[3], front[2]];
         let uvs_back = [uvs[1], uvs[0], uvs[3], uvs[2]];
         mesh.opaque
-            .push_quad(back, uvs_back, lights, 0.95, emissive, sky, torch, false);
+            .push_quad(back, uvs_back, lights, NORMAL_FOLIAGE, emissive, sky, torch, false);
     }
 }
 
@@ -651,8 +704,8 @@ mod tests {
             &registry(),
             &open_sky(),
         );
-        assert!(mesh.opaque.vertices.iter().all(|v| v.sky_light == 1.0));
-        assert!(mesh.opaque.vertices.iter().all(|v| v.block_light == 0.0));
+        assert!(mesh.opaque.vertices.iter().all(|v| v.sky_light() == 1.0));
+        assert!(mesh.opaque.vertices.iter().all(|v| v.block_light() == 0.0));
     }
 
     #[test]
@@ -664,7 +717,7 @@ mod tests {
             &roofed(200),
         );
         assert!(!mesh.opaque.vertices.is_empty());
-        assert!(mesh.opaque.vertices.iter().all(|v| v.sky_light == 0.0));
+        assert!(mesh.opaque.vertices.iter().all(|v| v.sky_light() == 0.0));
     }
 
     #[test]
@@ -686,7 +739,7 @@ mod tests {
             &floodlit(MAX_LIGHT as u8),
         );
         assert!(!mesh.opaque.vertices.is_empty());
-        assert!(mesh.opaque.vertices.iter().all(|v| v.block_light == 1.0));
+        assert!(mesh.opaque.vertices.iter().all(|v| v.block_light() == 1.0));
     }
 
     #[test]
