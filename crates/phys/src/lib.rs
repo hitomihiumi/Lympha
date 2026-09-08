@@ -85,6 +85,47 @@ pub fn raycast(
     }
 }
 
+/// Distance along the ray to where it enters the axis-aligned box, or `None`
+/// when it misses. Used to hit entities with the same raycast that digs
+/// blocks: whatever the ray reaches first wins.
+///
+/// The slab method: intersect the ray's span with the box's span on every
+/// axis; the entry is where all three spans overlap first.
+pub fn ray_box_entry(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
+    let dir = dir.normalize_or_zero();
+    if dir == Vec3::ZERO {
+        return None;
+    }
+    let mut entry = 0.0f32;
+    let mut exit = f32::INFINITY;
+    for axis in 0..3 {
+        let (o, d, lo, hi) = (
+            origin[axis],
+            dir[axis],
+            min[axis],
+            max[axis],
+        );
+        if d.abs() < 1e-6 {
+            // Parallel to this axis: the ray must already sit inside the slab.
+            if o < lo || o > hi {
+                return None;
+            }
+            continue;
+        }
+        let (t0, t1) = if d > 0.0 {
+            ((lo - o) / d, (hi - o) / d)
+        } else {
+            ((hi - o) / d, (lo - o) / d)
+        };
+        entry = entry.max(t0);
+        exit = exit.min(t1);
+        if entry > exit {
+            return None;
+        }
+    }
+    Some(entry)
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct SweepOutcome {
     pub on_ground: bool,
@@ -284,6 +325,31 @@ mod tests {
         )
         .expect("hit");
         assert_eq!(hit.block, BlockPos::new(3, -1, 3));
+    }
+
+    #[test]
+    fn ray_box_entry_measures_the_first_contact() {
+        let origin = Vec3::new(0.5, 3.5, 0.5);
+        let (min, max) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0));
+        let hit = ray_box_entry(origin, Vec3::NEG_Y, min, max).expect("hit");
+        assert!((hit - 2.5).abs() < 1e-4, "3.5 down to the top face at 1.0, got {hit}");
+
+        // A diagonal ray travels until it meets the *last* slab it has to
+        // cross: x arrives at 0 only after 4.24 blocks, and that is where
+        // the ray finally enters the box (right at the corner).
+        let hit = ray_box_entry(
+            Vec3::new(-3.0, 3.0, 0.5),
+            Vec3::new(1.0, -1.0, 0.0),
+            min,
+            max,
+        )
+        .expect("hit");
+        assert!((hit - 4.2426).abs() < 1e-3, "got {hit}");
+
+        assert!(ray_box_entry(origin, Vec3::X, min, max).is_none(), "parallel and outside");
+        // Starting inside counts as an immediate hit.
+        let hit = ray_box_entry(Vec3::new(0.5, 0.5, 0.5), Vec3::NEG_Y, min, max).expect("hit");
+        assert!(hit.abs() < 1e-4);
     }
 
     #[test]

@@ -7,13 +7,16 @@ use lympha_mesh::{
 };
 use lympha_protocol::ClientMessage;
 use lympha_render::camera::Camera;
-use lympha_world::block::{BlockId, BlockRegistry, Face};
+use lympha_world::block::{
+    BlockId, BlockRegistry, Face, TileId, TILE_BASALT, TILE_COBBLESTONE,
+    TILE_GRASS_TOP, TILE_LEAVES,
+};
 use lympha_world::chunk::{Chunk, World};
 use lympha_world::{BlockPos, ChunkPos, SECTION_SIZE, SectionPos, WorldHeight};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::entities::{DroppedItems, DROP_SIZE};
+use crate::entities::{DroppedItems, DROP_SIZE, MobKind, Mobs};
 
 /// Unit-cube corners per face, counter-clockwise seen from outside, matching
 /// the terrain pipeline's backface culling. Order within a face is
@@ -28,6 +31,56 @@ const DROP_FACES: [(Face, [[f32; 3]; 4]); 6] = [
 ];
 /// Atlas corner for each face corner, v flipped so tile tops stay on top.
 const DROP_UVS: [[f32; 2]; 4] = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+
+/// Append one face of an entity box: local corners scaled to `half`, spun
+/// around Y by (sin, cos), moved to `center`. Rebuilt every frame; the vertex
+/// layout matches the section meshes, so the terrain pipeline draws it as-is.
+fn push_face(
+    vertices: &mut Vec<BlockVertex>,
+    indices: &mut Vec<u32>,
+    center: Vec3,
+    half: Vec3,
+    sin: f32,
+    cos: f32,
+    face: Face,
+    corners: [[f32; 3]; 4],
+    tile: TileId,
+    emissive: f32,
+) {
+    let tile_u = (tile % ATLAS_TILES as u8) as f32;
+    let tile_v = (tile / ATLAS_TILES as u8) as f32;
+    let inv = 1.0 / ATLAS_TILES as f32;
+    // Half a texel inward, so mip blending never bleeds a neighbour material
+    // onto the entity.
+    let pad = inv / 64.0;
+    let base = vertices.len() as u32;
+    for (corner, uv) in corners.iter().zip(DROP_UVS) {
+        let local = Vec3::new(
+            (corner[0] * 2.0 - 1.0) * half.x,
+            (corner[1] * 2.0 - 1.0) * half.y,
+            (corner[2] * 2.0 - 1.0) * half.z,
+        );
+        let spun = Vec3::new(
+            local.x * cos - local.z * sin,
+            local.y,
+            local.x * sin + local.z * cos,
+        );
+        let p = center + spun;
+        let u = tile_u * inv + pad + uv[0] * (inv - 2.0 * pad);
+        let v = tile_v * inv + pad + uv[1] * (inv - 2.0 * pad);
+        vertices.push(BlockVertex::new(
+            [p.x, p.y, p.z],
+            [u, v],
+            1.0,
+            1.0,
+            0.0,
+            face as u32,
+            emissive,
+        ));
+    }
+    indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
 
 /// How many chunk columns are uploaded into the GPU opacity window per frame.
 ///
@@ -472,7 +525,7 @@ impl RenderWorld {
     /// World-space mesh for the item drops: one small spinning cube each,
     /// textured from the block it is made of.
     ///
-    /// Rebuilt every frame on the CPU — a handful of drops is a few hundred
+    /// Rebuilt every frame on the CPU - a handful of drops is a few hundred
     /// vertices, far below what the mesh jobs push for a single section. Full
     /// sky light on every face: sampling the real light field per drop is not
     /// worth it for a quarter-block cube that is usually in the open; emissive
@@ -487,36 +540,97 @@ impl RenderWorld {
             let bob = (drop.age * 2.5).sin() * 0.03 + 0.06;
             let center = drop.center() + Vec3::new(0.0, bob, 0.0);
             for (face, corners) in DROP_FACES {
-                let tile = def.textures[face as usize];
-                let tile_u = (tile % ATLAS_TILES as u8) as f32;
-                let tile_v = (tile / ATLAS_TILES as u8) as f32;
-                let inv = 1.0 / ATLAS_TILES as f32;
-                // Half a texel inward, so mip blending never bleeds a
-                // neighbour material onto the drop.
-                let pad = inv / 64.0;
-                let base = vertices.len() as u32;
-                for (corner, uv) in corners.iter().zip(DROP_UVS) {
-                    let local =
-                        Vec3::new(corner[0] - 0.5, corner[1] - 0.5, corner[2] - 0.5) * DROP_SIZE;
-                    let spun = Vec3::new(
-                        local.x * cos - local.z * sin,
-                        local.y,
-                        local.x * sin + local.z * cos,
-                    );
-                    let p = center + spun;
-                    let u = tile_u * inv + pad + uv[0] * (inv - 2.0 * pad);
-                    let v = tile_v * inv + pad + uv[1] * (inv - 2.0 * pad);
-                    vertices.push(BlockVertex::new(
-                        [p.x, p.y, p.z],
-                        [u, v],
-                        1.0,
-                        1.0,
-                        0.0,
-                        face as u32,
-                        def.emissive,
-                    ));
+                push_face(
+                    &mut vertices,
+                    &mut indices,
+                    center,
+                    Vec3::splat(DROP_SIZE * 0.5),
+                    sin,
+                    cos,
+                    face,
+                    corners,
+                    def.textures[face as usize],
+                    def.emissive,
+                );
+            }
+        }
+        (vertices, indices)
+    }
+
+    /// World-space mesh for the mobs: two boxes each (body and head),
+    /// textured from placeholder atlas tiles until real models arrive.
+    /// Turned to face their movement, exactly like the AI that drives it.
+    pub fn mob_mesh(&self, mobs: &Mobs) -> (Vec<BlockVertex>, Vec<u32>) {
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        for mob in mobs.iter() {
+            let feet = mob.body.position;
+            let (sin, cos) = mob.yaw.sin_cos();
+            match mob.kind {
+                MobKind::Passive => {
+                    // A green critter: leafy body, head out front.
+                    for (face, corners) in DROP_FACES {
+                        push_face(
+                            &mut vertices,
+                            &mut indices,
+                            feet + Vec3::new(0.0, 0.2, 0.0),
+                            Vec3::new(0.19, 0.13, 0.26),
+                            sin,
+                            cos,
+                            face,
+                            corners,
+                            TILE_LEAVES,
+                            0.0,
+                        );
+                    }
+                    let head = feet + Vec3::new(0.16 * sin, 0.44, 0.16 * cos);
+                    for (face, corners) in DROP_FACES {
+                        push_face(
+                            &mut vertices,
+                            &mut indices,
+                            head,
+                            Vec3::splat(0.12),
+                            sin,
+                            cos,
+                            face,
+                            corners,
+                            TILE_GRASS_TOP,
+                            0.0,
+                        );
+                    }
                 }
-                indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+                MobKind::Hostile => {
+                    // A shambling husk: cobble slab body, dark basalt head.
+                    for (face, corners) in DROP_FACES {
+                        push_face(
+                            &mut vertices,
+                            &mut indices,
+                            feet + Vec3::new(0.0, 0.38, 0.0),
+                            Vec3::new(0.21, 0.24, 0.15),
+                            sin,
+                            cos,
+                            face,
+                            corners,
+                            TILE_COBBLESTONE,
+                            0.0,
+                        );
+                    }
+                    let head = feet + Vec3::new(0.05 * sin, 0.76, 0.05 * cos);
+                    for (face, corners) in DROP_FACES {
+                        push_face(
+                            &mut vertices,
+                            &mut indices,
+                            head,
+                            Vec3::splat(0.15),
+                            sin,
+                            cos,
+                            face,
+                            corners,
+                            TILE_BASALT,
+                            0.0,
+                        );
+                    }
+                }
             }
         }
         (vertices, indices)

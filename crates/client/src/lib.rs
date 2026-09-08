@@ -21,6 +21,7 @@ use lympha_world::block::BlockRegistry;
 use lympha_world::{BlockPos, WorldHeight};
 use render_world::RenderWorld;
 use lympha_core::worlds::{GameMode, WorldStore, random_seed};
+use entities::{MobKind, Mobs};
 use health::Vitals;
 use ui::{Screen, Settings, StatsSnapshot, UiAction, UiState};
 use winit::application::ApplicationHandler;
@@ -100,6 +101,12 @@ pub struct Client {
     vitals: Vitals,
     /// Loose item drops lying in the world.
     drops: entities::DroppedItems,
+    /// Mobs wandering the loaded window.
+    mobs: Mobs,
+    /// Seconds until the next mob-spawn attempt.
+    mob_spawn_timer: f32,
+    /// Deterministic scatter for spawn positions and timings.
+    spawn_rng: u64,
     /// Bedrock, which survival refuses to break.
     bedrock_id: Option<u16>,
     /// Last position reported to the server, so it is not told every frame.
@@ -183,6 +190,9 @@ impl Client {
             ui_layer: None,
             vitals: Vitals::full(),
             drops: entities::DroppedItems::new(),
+            mobs: Mobs::new(),
+            mob_spawn_timer: 3.0,
+            spawn_rng: 0x853C_49E6_748F_EA9B,
             egui_ctx: egui::Context::default(),
             egui_state: None,
             transparent_cursor: egui::CustomCursorImage {
@@ -229,6 +239,7 @@ impl Client {
             .unwrap_or_else(|| WorldHeight::new(256).expect("256 is valid"));
         self.render_world = RenderWorld::new(height, Arc::clone(&self.registry));
         self.drops.clear();
+        self.mobs.clear();
         if let Some(renderer) = &mut self.renderer {
             renderer.clear_sections();
         }
@@ -622,6 +633,121 @@ impl Client {
         }
     }
 
+    /// Advance the mobs, roll new spawns, and apply whatever they did to the
+    /// player.
+    fn update_mobs(&mut self, dt: f32) {
+        self.mob_spawn_timer -= dt;
+        if self.mob_spawn_timer <= 0.0 {
+            self.mob_spawn_timer = 2.0;
+            self.try_spawn_mobs();
+        }
+        let targetable = self.ui.game_mode == GameMode::Survival && !self.vitals.is_dead();
+        let player = self.player.body.position;
+        let tick = self.mobs.update(dt, &self.render_world, player, targetable);
+        if tick.damage > 0.0 {
+            self.vitals.damage(tick.damage);
+            if self.vitals.is_dead() {
+                tracing::info!("player died to a mob");
+                self.ui.push(Screen::Death);
+            }
+        }
+        // Dawn clears the hostiles; anything left behind by a flying player
+        // stops being simulated.
+        let night = lympha_world::daylight::compute(self.day_fraction).is_night;
+        if !night {
+            self.mobs.despawn_kind(MobKind::Hostile);
+        }
+        self.mobs.despawn_far(player, 64.0);
+    }
+
+    /// A few spawn attempts per cadence tick: passive critters on open grass
+    /// by day, hostile husks on any dry surface at night. Biome rules are
+    /// approximated by the ground block (grass) and the sky state (night);
+    /// caves are left for a later pass.
+    fn try_spawn_mobs(&mut self) {
+        let night = lympha_world::daylight::compute(self.day_fraction).is_night;
+        let grass = self.registry.by_name("grass").map_or(u16::MAX, |id| id.0);
+        let player = self.player.body.position;
+        for _ in 0..4 {
+            self.spawn_rng = self
+                .spawn_rng
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(0xB7);
+            let angle = ((self.spawn_rng >> 32) as f32 / (1u64 << 32) as f32)
+                * std::f32::consts::TAU;
+            let radius = 14.0 + ((self.spawn_rng >> 48) as f32 / 65536.0) * 30.0;
+            let x = player.x + angle.sin() * radius;
+            let z = player.z + angle.cos() * radius;
+            let Some((ground_y, ground_block)) = self.find_spawn_ground(x, z) else {
+                continue;
+            };
+            let kind = if !night && ground_block == grass {
+                MobKind::Passive
+            } else if night {
+                MobKind::Hostile
+            } else {
+                continue;
+            };
+            if !self.mobs.can_spawn(kind) {
+                continue;
+            }
+            let y = ground_y as f32 + 1.01;
+            self.mobs.spawn(kind, Vec3::new(x, y, z));
+            tracing::debug!(kind = ?kind, x, z, "mob spawned");
+        }
+    }
+
+    /// Scan a column top down for the first standable spot: solid ground with
+    /// two blocks of air above, and not the sea. Unloaded columns read as air
+    /// everywhere and return `None`, which keeps spawns inside the loaded
+    /// window for free.
+    fn find_spawn_ground(&self, x: f32, z: f32) -> Option<(i32, u16)> {
+        let bx = x.floor() as i32;
+        let bz = z.floor() as i32;
+        let top = (self.player.body.position.y as i32 + 24)
+            .min(self.world_height_blocks as i32 - 2);
+        let bottom = (self.player.body.position.y as i32 - 32).max(1);
+        let mut y = top;
+        while y >= bottom {
+            let here = self.render_world.block_at(BlockPos::new(bx, y, bz));
+            if here != 0 {
+                if here != self.water_id {
+                    let above = self.render_world.block_at(BlockPos::new(bx, y + 1, bz));
+                    let headroom = self.render_world.block_at(BlockPos::new(bx, y + 2, bz));
+                    if above == 0 && headroom == 0 {
+                        return Some((y, here));
+                    }
+                }
+                // The first solid layer from the top is the surface; if it is
+                // not standable (water, a dense canopy), the column is passed.
+                return None;
+            }
+            y -= 1;
+        }
+        None
+    }
+
+    /// Swing at a mob if the crosshair ray reaches one before any block.
+    /// Returns whether the swing connected, so the click is not also spent on
+    /// digging whatever stands behind it.
+    fn attack_mob(&mut self) -> bool {
+        if self.vitals.is_dead() {
+            return true;
+        }
+        let origin = self.camera.position;
+        let dir = self.camera.forward();
+        let mut cap: f32 = 3.2;
+        // Walls count: the block the crosshair rests on bounds the swing, so
+        // a mob behind it cannot be hit through the stone.
+        if let Some(hit) = self.current_hit {
+            let min = Vec3::new(hit.block.x as f32, hit.block.y as f32, hit.block.z as f32);
+            if let Some(t) = lympha_phys::ray_box_entry(origin, dir, min, min + Vec3::splat(1.0)) {
+                cap = cap.min(t);
+            }
+        }
+        self.mobs.strike(origin, dir, cap, 4.0)
+    }
+
     fn is_submerged(&self) -> bool {
         let feet = self.player.body.position;
         let head = feet + Vec3::new(0.0, EYE_HEIGHT, 0.0);
@@ -926,7 +1052,13 @@ impl ApplicationHandler for Client {
                         return;
                     };
                     match button {
-                        MouseButton::Left => self.break_block(hit.block),
+                        // A swing that connects spends the click; otherwise
+                        // the left button digs.
+                        MouseButton::Left => {
+                            if !self.attack_mob() {
+                                self.break_block(hit.block);
+                            }
+                        }
                         MouseButton::Right => self.place_block(hit.adjacent),
                         _ => {}
                     }
@@ -983,6 +1115,7 @@ impl ApplicationHandler for Client {
                 if self.ui.in_world {
                     self.update_player(dt);
                     self.update_drops(dt);
+                    self.update_mobs(dt);
                 }
                 self.stream_chunks();
 
@@ -1079,7 +1212,10 @@ impl ApplicationHandler for Client {
                 // Rebuild the drop cubes for this frame; a few hundred
                 // vertices at most.
                 {
-                    let (verts, inds) = self.render_world.drop_mesh(&self.drops);
+                    let (mut verts, mut inds) = self.render_world.drop_mesh(&self.drops);
+                    let (mob_verts, mob_inds) = self.render_world.mob_mesh(&self.mobs);
+                    verts.extend(mob_verts);
+                    inds.extend(mob_inds);
                     renderer.upload_entities(&verts, &inds);
                 }
                 let daylight = lympha_world::daylight::compute(self.day_fraction);
