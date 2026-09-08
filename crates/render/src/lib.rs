@@ -89,6 +89,8 @@ struct FrameUniforms {
     ambient: [f32; 4],
     params: [f32; 4],
     world_origin: [f32; 4],
+    world_size: [f32; 4],
+    toggles: [f32; 4],
 }
 
 #[repr(C)]
@@ -126,6 +128,9 @@ pub struct FrameParams<'a, 'b> {
     pub bloom: f32,
     /// How far the world is actually drawn, in blocks. Anchors the distance haze.
     pub view_distance: f32,
+    /// Screen-space reflections on water. The single most expensive effect in
+    /// the frame, and the first thing to turn off on a tight budget.
+    pub reflections: bool,
 }
 
 pub struct UiFrame<'layer, 'prims> {
@@ -142,6 +147,9 @@ const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const SUN_TRACE_DISTANCE: f32 = 34.0;
 /// Bloom mip levels below half resolution. Four reaches wide enough to glow.
 const BLOOM_MIPS: usize = 4;
+
+/// Sections to draw this frame, each paired with its squared distance to the eye.
+type DrawList<'a> = Vec<(f32, &'a SectionBuffers)>;
 
 struct MeshBuffers {
     vertices: wgpu::Buffer,
@@ -468,7 +476,7 @@ impl Renderer {
                 height: atlas::ATLAS_PX,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: 1,
+            mip_level_count: atlas::MIP_LEVELS,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -479,21 +487,34 @@ impl Renderer {
             tracing::info!("no atlas image supplied, using procedural placeholder");
             atlas::placeholder_atlas()
         });
-        queue.write_texture(
-            atlas_texture.as_image_copy(),
-            &atlas_data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(atlas::ATLAS_PX * 4),
-                rows_per_image: Some(atlas::ATLAS_PX),
-            },
-            wgpu::Extent3d {
-                width: atlas::ATLAS_PX,
-                height: atlas::ATLAS_PX,
-                depth_or_array_layers: 1,
-            },
-        );
+        // Without mips, a texture this detailed turns into crawling noise as soon
+        // as a block is more than a few metres away.
+        for (level, pixels) in atlas::build_mips(&atlas_data).into_iter().enumerate() {
+            let side = atlas::ATLAS_PX >> level;
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &atlas_texture,
+                    mip_level: level as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(side * 4),
+                    rows_per_image: Some(side),
+                },
+                wgpu::Extent3d {
+                    width: side,
+                    height: side,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         let atlas_view = atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        // Nearest within a level keeps the pixel art crisp and, just as
+        // importantly, never samples across a tile border into the neighbouring
+        // material. Blending between levels is what removes the shimmer.
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("lympha-atlas-sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -501,7 +522,9 @@ impl Renderer {
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            lod_min_clamp: 0.0,
+            lod_max_clamp: (atlas::MIP_LEVELS - 1) as f32,
             ..Default::default()
         });
         // Bloom needs real bilinear taps; the atlas sampler is deliberately
@@ -536,7 +559,7 @@ impl Renderer {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
@@ -545,7 +568,8 @@ impl Renderer {
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                    // Filtering, because the sampler blends between mip levels.
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
             ],
@@ -1085,14 +1109,22 @@ impl Renderer {
         (self.world_origin, self.world_size)
     }
 
-    /// (Re)create the voxel opacity window. Coordinates must be multiples of 16 on
-    /// the horizontal axes so chunk-column uploads line up. Returns true when the
-    /// window was rebuilt (the caller must re-upload every column inside it).
+    /// Point the voxel opacity window at `origin`, resizing it if needed.
+    ///
+    /// Moving the window does **not** move or discard what is already in it: the
+    /// shader addresses the texture by wrapped world position, so recentring is
+    /// just a change of origin and only the strip that came into view needs
+    /// uploading. Rebuilding, which does throw everything away, happens only when
+    /// the size changes - that is what the return value reports.
+    ///
+    /// Horizontal coordinates and sizes must be multiples of 16 so a chunk column
+    /// never straddles the wrap seam.
     pub fn ensure_world_window(&mut self, origin: [i32; 3], size: [u32; 3]) -> bool {
-        if self.world_origin == origin && self.world_size == size {
+        let size = [size[0].max(1), size[1].max(1), size[2].max(1)];
+        if self.world_size == size {
+            self.world_origin = origin;
             return false;
         }
-        let size = [size[0].max(1), size[1].max(1), size[2].max(1)];
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("lympha-world-opacity"),
             // Texture axes are (width=Y, height=X, depth=Z): the shaders read
@@ -1130,7 +1162,8 @@ impl Renderer {
     /// Upload a compact `size[0] * size[1] * size[2]` block of shadow opacity
     /// (y fastest, then x, then z) into the world window at `origin`. Rows are
     /// padded to the wgpu-required 256 byte alignment; anything outside the
-    /// window is clipped away.
+    /// window is clipped away, and the destination is wrapped into the scrolling
+    /// window.
     pub fn write_voxels(&mut self, origin: [i32; 3], size: [u32; 3], compact: &[u8]) {
         let Some((tex_origin, tex_size, bytes_per_row, padded)) =
             pack_voxel_region(origin, size, self.world_origin, self.world_size, compact)
@@ -1207,6 +1240,15 @@ impl Renderer {
         self.store.sections.remove(&pos);
     }
 
+    /// Drop every uploaded section.
+    ///
+    /// Used when a world closes: the meshes belong to that world, and keeping
+    /// them would draw the old terrain underneath the new one.
+    pub fn clear_sections(&mut self) {
+        self.store.sections.clear();
+        self.drawn_sections = 0;
+    }
+
     pub fn remove_column(&mut self, pos: ChunkPos) {
         self.store
             .sections
@@ -1231,11 +1273,7 @@ impl Renderer {
     /// depth prepass effective: the closest surfaces claim the depth buffer
     /// first and everything behind them is rejected before it is shaded. Water
     /// comes back far to near, because alpha blending is order dependent.
-    fn visible_sections(
-        &self,
-        frustum: &Frustum,
-        eye: Vec3,
-    ) -> (Vec<(f32, &SectionBuffers)>, Vec<(f32, &SectionBuffers)>) {
+    fn visible_sections(&self, frustum: &Frustum, eye: Vec3) -> (DrawList<'_>, DrawList<'_>) {
         let mut opaque = Vec::new();
         let mut transparent = Vec::new();
         for (pos, buffers) in self.store.sections.iter() {
@@ -1346,6 +1384,18 @@ impl Renderer {
                 self.world_origin[0] as f32,
                 self.world_origin[1] as f32,
                 self.world_origin[2] as f32,
+                0.0,
+            ],
+            world_size: [
+                self.world_size[0] as f32,
+                self.world_size[1] as f32,
+                self.world_size[2] as f32,
+                0.0,
+            ],
+            toggles: [
+                if frame_params.reflections { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
                 0.0,
             ],
         };
@@ -1689,11 +1739,24 @@ fn pack_voxel_region(
             padded[dst..dst + ext[1]].copy_from_slice(&compact[src..src + ext[1]]);
         }
     }
+    // Window-local coordinates become texture coordinates by wrapping the world
+    // position, which is what lets the window scroll in place. Callers upload
+    // whole 16-aligned chunk columns into a window whose size is a multiple of
+    // 16, so a region never straddles the seam and never needs splitting.
+    let wrap = |axis: usize| {
+        let world = window_origin[axis] + lo[axis];
+        let modulus = window_size[axis] as i32;
+        world.rem_euclid(modulus) as u32
+    };
+    debug_assert!(
+        (0..3).all(|axis| wrap(axis) + ext[axis] as u32 <= window_size[axis]),
+        "voxel upload straddles the window seam"
+    );
     Some((
         wgpu::Origin3d {
-            x: lo[1] as u32,
-            y: lo[0] as u32,
-            z: lo[2] as u32,
+            x: wrap(1),
+            y: wrap(0),
+            z: wrap(2),
         },
         wgpu::Extent3d {
             width: ext[1] as u32,
@@ -1774,6 +1837,40 @@ mod tests {
     }
 
     #[test]
+    fn a_column_keeps_its_texels_while_the_window_scrolls() {
+        // The whole point of the scrolling window: a column that is still in view
+        // after the window moves must land on the same texels, so nothing has to
+        // be re-uploaded and the shadows never blink out.
+        let size = [64u32, 16, 64];
+        let column = vec![7u8; 16 * 16 * 16];
+        let at = |window_x: i32| {
+            pack_voxel_region([32, 0, 32], [16, 16, 16], [window_x, 0, 0], size, &column)
+                .expect("column is inside the window")
+                .0
+        };
+        let before = at(0);
+        let after = at(16);
+        assert_eq!(
+            (before.x, before.y, before.z),
+            (after.x, after.y, after.z),
+            "the column did not move when the window did"
+        );
+
+        // A column past the far edge wraps around to the near one, which is what
+        // reuses the texels of the column that just scrolled out.
+        let wrapped = pack_voxel_region([80, 0, 32], [16, 16, 16], [64, 0, 0], size, &column)
+            .expect("inside the moved window")
+            .0;
+        assert_eq!(wrapped.y, 16, "world x 80 wraps to texel 16 of a 64 wide window");
+
+        // Negative world coordinates wrap the same way, not towards zero.
+        let negative = pack_voxel_region([-32, 0, 0], [16, 16, 16], [-64, 0, 0], size, &column)
+            .expect("inside the window")
+            .0;
+        assert_eq!(negative.y, 32, "world x -32 wraps to texel 32");
+    }
+
+    #[test]
     fn voxel_region_outside_window_is_skipped() {
         let compact = [7u8];
         assert!(pack_voxel_region([100, 0, 0], [1, 1, 1], [0, 0, 0], [8, 8, 8], &compact).is_none());
@@ -1789,7 +1886,9 @@ mod tests {
         let (origin, extent, stride, padded) =
             pack_voxel_region([-6, 0, 0], size, [-4, 0, 0], [8, 8, 8], &compact).unwrap();
         assert_eq!(extent.height, 2, "only x -2..0 is inside the window");
-        assert_eq!(origin.y, 0, "clipped region starts at the window edge");
+        // World x -4 is the window edge, and in a wrapping 8 wide window that is
+        // texel 4, not texel 0.
+        assert_eq!(origin.y, 4, "clipped region wraps like everything else");
         assert_eq!(padded[0], 5, "first inside voxel is compact x=2, y=0");
         assert_eq!(padded[1], 6);
         assert_eq!(padded[stride as usize], 7, "next X row is compact x=3");

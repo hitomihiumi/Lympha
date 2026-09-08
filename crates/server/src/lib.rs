@@ -3,6 +3,7 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use lympha_core::config::EngineConfig;
+use lympha_core::worlds::{PlayerState, WorldMeta, WorldStore};
 use lympha_protocol::{ClientMessage, ServerMessage};
 use lympha_script::ScriptHost;
 use lympha_world::block::{BlockId, BlockRegistry};
@@ -21,20 +22,37 @@ const SAVE_VERSION: u32 = 1;
 const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(30);
 const MODS_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 const SCRIPT_COMMAND_DEPTH: u32 = 4;
+/// Column a brand new world spawns the player in. The height comes from the
+/// generator, so the player lands on the surface instead of inside it.
+const SPAWN_X: i32 = 8;
+const SPAWN_Z: i32 = 8;
+
+/// The world the server currently has open, if any.
+///
+/// Between worlds the server keeps running and simply has nothing to simulate:
+/// the client sits in the main menu, and opening a world swaps this in without
+/// tearing down the connection.
+struct OpenWorld {
+    slug: String,
+    meta: WorldMeta,
+    world: World,
+    generator: TerrainGenerator,
+    requested: HashSet<ChunkPos>,
+    dirty: HashSet<ChunkPos>,
+    /// Seconds into the current day. Persisted as a fraction.
+    day_secs: f32,
+}
 
 pub struct Server {
     config: EngineConfig,
+    worlds: WorldStore,
+    open: Option<OpenWorld>,
     registry: Arc<BlockRegistry>,
     host: ScriptHost,
     from_client: Receiver<ClientMessage>,
     to_client: Sender<ServerMessage>,
-    world: World,
-    generator: TerrainGenerator,
     generation_tx: crossbeam_channel::Sender<(ChunkPos, Chunk)>,
     generation_rx: crossbeam_channel::Receiver<(ChunkPos, Chunk)>,
-    requested: HashSet<ChunkPos>,
-    dirty: HashSet<ChunkPos>,
-    day_secs: f32,
     last_autosave: Instant,
     last_mods_scan: Instant,
     tick: u64,
@@ -49,32 +67,125 @@ impl Server {
         from_client: Receiver<ClientMessage>,
         to_client: Sender<ServerMessage>,
     ) -> Self {
-        let day_secs_start = 0.15 * config.day_length_secs.max(1) as f32;
-        let height = WorldHeight::new(config.world.height).unwrap_or_else(|| {
-            tracing::warn!(height = config.world.height, "invalid world height, using 256");
-            WorldHeight::new(256).unwrap()
-        });
-        let terrain_blocks =
-            TerrainBlocks::from_registry(&registry).expect("registry is complete");
-        let generator = TerrainGenerator::new(config.world.seed, height, terrain_blocks);
         let (generation_tx, generation_rx) = crossbeam_channel::unbounded();
+        let worlds = WorldStore::new(&config.world.save_dir).with_default_seed(config.world.seed);
         Self {
             config,
+            worlds,
+            open: None,
             registry,
             host,
             from_client,
             to_client,
-            world: World::new(height),
-            generator,
             generation_tx,
             generation_rx,
-            requested: HashSet::new(),
-            dirty: HashSet::new(),
-            day_secs: day_secs_start,
             last_autosave: Instant::now(),
             last_mods_scan: Instant::now(),
             tick: 0,
             running: true,
+        }
+    }
+
+    fn world_height(&self) -> WorldHeight {
+        WorldHeight::new(self.config.world.height).unwrap_or_else(|| {
+            tracing::warn!(height = self.config.world.height, "invalid world height, using 256");
+            WorldHeight::new(256).expect("256 is a valid height")
+        })
+    }
+
+    /// Load a world and tell the client where to stand.
+    ///
+    /// Any world already open is saved and closed first, so switching worlds
+    /// from the menu cannot leave half of one behind in memory.
+    fn open_world(&mut self, slug: &str) {
+        self.close_world();
+        let Some(meta) = self.worlds.read_meta(slug) else {
+            tracing::warn!(world = %slug, "no such world");
+            self.notify(format!("world `{slug}` not found"));
+            return;
+        };
+        let height = self.world_height();
+        let terrain_blocks =
+            TerrainBlocks::from_registry(&self.registry).expect("registry is complete");
+        let generator = TerrainGenerator::new(meta.seed, height, terrain_blocks);
+        // A world with no stored player position is a new one; drop the player
+        // on the surface the generator promises rather than at a fixed height,
+        // which is how spawning inside a hill used to happen.
+        let (spawn, yaw, pitch) = match meta.player {
+            Some(state) => (state.position, state.yaw, state.pitch),
+            None => {
+                let surface = generator.surface_height(SPAWN_X, SPAWN_Z);
+                (
+                    [SPAWN_X as f32 + 0.5, surface as f32 + 2.0, SPAWN_Z as f32 + 0.5],
+                    2.35,
+                    -0.15,
+                )
+            }
+        };
+        let day_secs = meta.day_fraction.rem_euclid(1.0) * self.config.day_length_secs.max(1) as f32;
+        tracing::info!(
+            world = %slug,
+            name = %meta.name,
+            seed = meta.seed,
+            mode = %meta.game_mode,
+            "world opened"
+        );
+        let ready = ServerMessage::WorldReady {
+            slug: slug.to_string(),
+            name: meta.name.clone(),
+            seed: meta.seed,
+            game_mode: meta.game_mode,
+            spawn,
+            yaw,
+            pitch,
+            day_fraction: meta.day_fraction,
+        };
+        self.open = Some(OpenWorld {
+            slug: slug.to_string(),
+            meta,
+            world: World::new(height),
+            generator,
+            requested: HashSet::new(),
+            dirty: HashSet::new(),
+            day_secs,
+        });
+        self.worlds.touch(slug);
+        if self.to_client.send(ready).is_err() {
+            self.running = false;
+        }
+    }
+
+    /// Save the open world, write its descriptor and let it go.
+    fn close_world(&mut self) {
+        if self.open.is_none() {
+            return;
+        }
+        self.save_dirty_columns(usize::MAX);
+        if let Some(open) = self.open.take() {
+            let mut meta = open.meta;
+            let day_len = self.config.day_length_secs.max(1) as f32;
+            meta.day_fraction = (open.day_secs / day_len).rem_euclid(1.0);
+            meta.played_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if let Err(error) = self.worlds.write_meta(&open.slug, &meta) {
+                tracing::error!(world = %open.slug, %error, "failed to write world descriptor");
+            }
+            tracing::info!(world = %open.slug, columns = open.world.column_count(), "world closed");
+        }
+        if self.to_client.send(ServerMessage::WorldClosed).is_err() {
+            self.running = false;
+        }
+    }
+
+    fn notify(&mut self, text: impl Into<String>) {
+        if self
+            .to_client
+            .send(ServerMessage::Notice { text: text.into() })
+            .is_err()
+        {
+            self.running = false;
         }
     }
 
@@ -84,9 +195,8 @@ impl Server {
 
         tracing::info!(
             tick_rate = self.config.tick_rate,
-            seed = self.config.world.seed,
-            height = self.world.height().blocks(),
-            save_dir = %self.config.world.save_dir,
+            height = self.config.world.height,
+            saves = %self.config.world.save_dir,
             "server started"
         );
         let mut next_tick = Instant::now();
@@ -117,6 +227,33 @@ impl Server {
                         self.config.tick_rate = tps.clamp(1, 250);
                         tracing::info!(tps = self.config.tick_rate, "tick rate updated");
                     }
+                    Ok(ClientMessage::OpenWorld { slug }) => self.open_world(&slug),
+                    Ok(ClientMessage::LeaveWorld) => self.close_world(),
+                    Ok(ClientMessage::PlayerMoved {
+                        position,
+                        yaw,
+                        pitch,
+                        game_mode,
+                    }) => {
+                        if let Some(open) = &mut self.open {
+                            open.meta.player = Some(PlayerState {
+                                position,
+                                yaw,
+                                pitch,
+                            });
+                            open.meta.game_mode = game_mode;
+                        }
+                    }
+                    Ok(ClientMessage::SetTime { fraction }) => {
+                        let day_len = self.config.day_length_secs.max(1) as f32;
+                        if let Some(open) = &mut self.open {
+                            open.day_secs = fraction.rem_euclid(1.0) * day_len;
+                        }
+                    }
+                    Ok(ClientMessage::SaveNow) => {
+                        let saved = self.save_dirty_columns(usize::MAX);
+                        self.notify(format!("saved {saved} column(s)"));
+                    }
                     Ok(ClientMessage::Shutdown) => self.running = false,
                     Err(RecvTimeoutError::Timeout) => break,
                     Err(RecvTimeoutError::Disconnected) => self.running = false,
@@ -126,6 +263,8 @@ impl Server {
             if !self.running {
                 break;
             }
+            // Mods keep ticking between worlds so timers and hot reload survive
+            // a trip back to the menu; only world simulation pauses.
             self.host.on_tick(self.tick);
             self.drain_script_commands(SCRIPT_COMMAND_DEPTH);
             if self.last_mods_scan.elapsed() >= MODS_SCAN_INTERVAL {
@@ -152,20 +291,24 @@ impl Server {
             }
             self.tick = self.tick.wrapping_add(1);
             window_ticks += 1;
-            self.day_secs += period.as_secs_f32();
+            if let Some(open) = &mut self.open {
+                open.day_secs += period.as_secs_f32();
+            }
             let elapsed = window_start.elapsed();
             if elapsed >= Duration::from_secs(1) {
                 let tps = window_ticks as f32 / elapsed.as_secs_f32();
                 window_ticks = 0;
                 window_start = Instant::now();
                 let day_len = self.config.day_length_secs.max(1) as f32;
-                let fraction = (self.day_secs / day_len) % 1.0;
-                if self
-                    .to_client
-                    .send(ServerMessage::TimeOfDay { fraction })
-                    .is_err()
-                {
-                    break;
+                if let Some(open) = &self.open {
+                    let fraction = (open.day_secs / day_len) % 1.0;
+                    if self
+                        .to_client
+                        .send(ServerMessage::TimeOfDay { fraction })
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
                 if self
                     .to_client
@@ -179,29 +322,31 @@ impl Server {
                 }
             }
         }
-        self.save_dirty_columns(usize::MAX);
-        tracing::info!(
-            ticks = self.tick,
-            columns = self.world.column_count(),
-            "server stopped"
-        );
+        self.close_world();
+        tracing::info!(ticks = self.tick, "server stopped");
     }
 
     fn request_chunk(&mut self, pos: ChunkPos) {
-        if self.world.contains_column(pos) {
+        // A request that arrives while no world is open is not an error: the
+        // client may still be draining the queue from the world it just left.
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        if open.world.contains_column(pos) {
             self.send_column(pos);
             return;
         }
-        if let Some(chunk) = load_column(&self.save_path(), pos, self.world.height().sections()) {
-            tracing::info!(x = pos.x, z = pos.z, "column loaded from disk");
-            self.world.insert_column(pos, chunk);
+        let dir = self.worlds.dir(&open.slug);
+        if let Some(chunk) = load_column(&dir, pos, open.world.height().sections()) {
+            tracing::debug!(x = pos.x, z = pos.z, "column loaded from disk");
+            open.world.insert_column(pos, chunk);
             self.send_column(pos);
             return;
         }
-        if !self.requested.insert(pos) {
+        if !open.requested.insert(pos) {
             return;
         }
-        let generator = self.generator.clone();
+        let generator = open.generator.clone();
         let generation_tx = self.generation_tx.clone();
         rayon::spawn(move || {
             let chunk = generator.generate(pos);
@@ -210,11 +355,13 @@ impl Server {
     }
 
     fn send_column(&mut self, pos: ChunkPos) {
-        let blocks = self
-            .world
-            .column(pos)
-            .expect("column present")
-            .blocks_flat();
+        let Some(open) = &self.open else {
+            return;
+        };
+        let Some(column) = open.world.column(pos) else {
+            return;
+        };
+        let blocks = column.blocks_flat();
         if self
             .to_client
             .send(ServerMessage::ChunkData { pos, blocks })
@@ -226,9 +373,15 @@ impl Server {
 
     fn collect_generated_columns(&mut self) {
         while let Ok((pos, chunk)) = self.generation_rx.try_recv() {
-            self.requested.remove(&pos);
-            self.world.insert_column(pos, chunk);
-            self.send_column(pos);
+            // Columns generated for a world that has since been closed are
+            // dropped rather than pushed into whatever is open now.
+            let Some(open) = &mut self.open else {
+                continue;
+            };
+            if open.requested.remove(&pos) {
+                open.world.insert_column(pos, chunk);
+                self.send_column(pos);
+            }
         }
     }
 
@@ -241,21 +394,24 @@ impl Server {
             tracing::warn!(?pos, "script command depth limit reached, dropping");
             return;
         }
-        if pos.y < 0 || pos.y >= self.world.height().blocks() as i32 {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        if pos.y < 0 || pos.y >= open.world.height().blocks() as i32 {
             tracing::warn!(?pos, "rejected block update out of vertical range");
             return;
         }
         let chunk_pos = pos.chunk();
-        if !self.world.contains_column(chunk_pos) {
+        if !open.world.contains_column(chunk_pos) {
             tracing::warn!(?pos, "rejected block update in unloaded column");
             return;
         }
-        let old = self.world.get_block(pos);
+        let old = open.world.get_block(pos);
         if old == block {
             return;
         }
-        self.world.set_block(pos, block);
-        self.dirty.insert(chunk_pos);
+        open.world.set_block(pos, block);
+        open.dirty.insert(chunk_pos);
         let old_name = self.registry.name_of(BlockId(old)).to_string();
         let new_name = self.registry.name_of(BlockId(block)).to_string();
         tracing::info!(x = pos.x, y = pos.y, z = pos.z, block = %new_name, "block updated");
@@ -296,25 +452,27 @@ impl Server {
         }
     }
 
-    fn save_path(&self) -> PathBuf {
-        PathBuf::from(&self.config.world.save_dir)
-    }
-
-    fn save_dirty_columns(&mut self, max_columns: usize) {
-        if self.dirty.is_empty() {
-            return;
+    /// Write changed columns to disk, newest first, up to a budget.
+    ///
+    /// Returns how many were written, which is what `/save` reports back.
+    fn save_dirty_columns(&mut self, max_columns: usize) -> usize {
+        let Some(open) = &mut self.open else {
+            return 0;
+        };
+        if open.dirty.is_empty() {
+            return 0;
         }
-        let dir = self.save_path();
+        let dir = self.worlds.dir(&open.slug);
         let mut saved = 0usize;
         let mut failed = Vec::new();
         let mut remaining = max_columns;
-        let candidates: Vec<ChunkPos> = self.dirty.drain().collect();
+        let candidates: Vec<ChunkPos> = open.dirty.drain().collect();
         for pos in candidates {
             if remaining == 0 {
-                self.dirty.insert(pos);
+                open.dirty.insert(pos);
                 continue;
             }
-            let Some(chunk) = self.world.column(pos) else {
+            let Some(chunk) = open.world.column(pos) else {
                 continue;
             };
             match save_column(&dir, pos, &chunk) {
@@ -328,10 +486,11 @@ impl Server {
                 }
             }
         }
-        self.dirty.extend(failed);
+        open.dirty.extend(failed);
         if saved > 0 {
             tracing::info!(saved, dir = %dir.display(), "world saved");
         }
+        saved
     }
 }
 
@@ -409,107 +568,244 @@ const SPIN_MARGIN: Duration = Duration::from_millis(2);
 mod tests {
     use super::*;
     use crossbeam_channel::bounded;
+    use lympha_core::worlds::GameMode;
     use lympha_protocol::ServerMessage as Msg;
+    use std::path::Path;
 
-    fn test_config(save_dir: &str) -> EngineConfig {
+    fn test_config(saves_root: &str) -> EngineConfig {
         EngineConfig {
             tick_rate: 50,
             world: lympha_core::config::WorldConfig {
-                save_dir: save_dir.to_string(),
+                save_dir: saves_root.to_string(),
                 ..Default::default()
             },
             ..Default::default()
         }
     }
 
-    #[test]
-    fn server_edits_blocks_and_persists_them() {
-        let dir = std::env::temp_dir().join(format!("lympha-test-{}", std::process::id()));
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lympha-server-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (to_server, from_client) = bounded::<ClientMessage>(32);
-        let (to_client, from_server) = bounded::<Msg>(64);
-        let registry = Arc::new(BlockRegistry::builtin());
-        let mut server = Server::new(
-            test_config(dir.to_str().unwrap()),
-            registry,
-            ScriptHost::empty(),
-            from_client,
-            to_client,
-        );
-        let handle = thread::spawn(move || server.run());
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
-        to_server
-            .send(ClientMessage::RequestChunk { pos: ChunkPos::new(0, 0) })
-            .unwrap();
+    /// A running server plus the ends of its two channels.
+    struct Harness {
+        to_server: Sender<ClientMessage>,
+        from_server: Receiver<Msg>,
+        handle: thread::JoinHandle<()>,
+    }
 
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut columns = 0;
-        while columns < 1 && Instant::now() < deadline {
-            match from_server.recv_timeout(Duration::from_millis(200)) {
-                Ok(Msg::ChunkData { .. }) => columns += 1,
-                Ok(_) => {}
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(_) => panic!("server hung up"),
+    impl Harness {
+        fn start(root: &Path) -> Self {
+            let (to_server, from_client) = bounded::<ClientMessage>(64);
+            let (to_client, from_server) = bounded::<Msg>(256);
+            let mut server = Server::new(
+                test_config(root.to_str().unwrap()),
+                Arc::new(BlockRegistry::builtin()),
+                ScriptHost::empty(),
+                from_client,
+                to_client,
+            );
+            let handle = thread::spawn(move || server.run());
+            Self {
+                to_server,
+                from_server,
+                handle,
             }
         }
-        assert!(columns >= 1, "no chunk streamed");
+
+        fn send(&self, message: ClientMessage) {
+            self.to_server.send(message).expect("server is listening");
+        }
+
+        /// Pump messages until `want` returns something, or give up.
+        fn wait_for<T>(&self, what: &str, mut want: impl FnMut(&Msg) -> Option<T>) -> T {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                match self.from_server.recv_timeout(Duration::from_millis(200)) {
+                    Ok(message) => {
+                        if let Some(found) = want(&message) {
+                            return found;
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(_) => panic!("server hung up while waiting for {what}"),
+                }
+            }
+            panic!("timed out waiting for {what}");
+        }
+
+        fn stop(self) {
+            self.send(ClientMessage::Shutdown);
+            self.handle.join().expect("server thread");
+        }
+    }
+
+    #[test]
+    fn a_world_opens_with_the_player_above_ground() {
+        // Spawning at a fixed height put the player inside a hill whenever the
+        // terrain there was tall enough, so the spawn comes from the generator.
+        let root = temp_root("spawn");
+        let store = WorldStore::new(&root);
+        let world = store.create("Spawn Test", 20260830, GameMode::Survival).unwrap();
+        let harness = Harness::start(&root);
+        harness.send(ClientMessage::OpenWorld {
+            slug: world.slug.clone(),
+        });
+        let (spawn, mode) = harness.wait_for("world ready", |message| match message {
+            Msg::WorldReady {
+                spawn, game_mode, ..
+            } => Some((*spawn, *game_mode)),
+            _ => None,
+        });
+        assert_eq!(mode, GameMode::Survival, "the world's mode is reported back");
+
+        let height = WorldHeight::new(256).unwrap();
+        let blocks = TerrainBlocks::from_registry(&BlockRegistry::builtin()).unwrap();
+        let generator = TerrainGenerator::new(20260830, height, blocks);
+        let surface = generator.surface_height(SPAWN_X, SPAWN_Z) as f32;
+        assert!(
+            spawn[1] > surface,
+            "spawn {} is not above the surface {surface}",
+            spawn[1]
+        );
+        harness.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edits_persist_and_the_descriptor_remembers_the_player() {
+        let root = temp_root("persist");
+        let store = WorldStore::new(&root);
+        let world = store.create("Persist", 4242, GameMode::Creative).unwrap();
+
+        let harness = Harness::start(&root);
+        harness.send(ClientMessage::OpenWorld {
+            slug: world.slug.clone(),
+        });
+        harness.wait_for("world ready", |m| matches!(m, Msg::WorldReady { .. }).then_some(()));
+        harness.send(ClientMessage::RequestChunk {
+            pos: ChunkPos::new(0, 0),
+        });
+        harness.wait_for("first column", |m| {
+            matches!(m, Msg::ChunkData { .. }).then_some(())
+        });
 
         let target = BlockPos::new(5, 70, 5);
-        to_server
-            .send(ClientMessage::SetBlock { pos: target, block: 4 })
-            .unwrap();
-        let mut confirmed = false;
-        while Instant::now() < deadline && !confirmed {
-            match from_server.recv_timeout(Duration::from_millis(200)) {
-                Ok(Msg::BlockUpdate { pos, block }) => {
-                    assert_eq!(pos, target);
-                    assert_eq!(block, 4);
-                    confirmed = true;
-                }
-                Ok(_) => {}
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(_) => panic!("server hung up"),
-            }
-        }
-        assert!(confirmed, "no block update received");
+        harness.send(ClientMessage::SetBlock {
+            pos: target,
+            block: 4,
+        });
+        harness.wait_for("block update", |m| match m {
+            Msg::BlockUpdate { pos, block } if *pos == target && *block == 4 => Some(()),
+            _ => None,
+        });
+        harness.send(ClientMessage::PlayerMoved {
+            position: [1.0, 90.0, 2.0],
+            yaw: 0.5,
+            pitch: -0.25,
+            game_mode: GameMode::Survival,
+        });
+        harness.stop();
 
-        to_server.send(ClientMessage::Shutdown).unwrap();
-        handle.join().unwrap();
-
-        let saved = dir.join("col_0_0.bin.gz");
-        assert!(saved.exists(), "column save file missing");
-
-        let (to_server2, from_client2) = bounded::<ClientMessage>(32);
-        let (to_client2, from_server2) = bounded::<Msg>(64);
-        let registry = Arc::new(BlockRegistry::builtin());
-        let mut server2 = Server::new(
-            test_config(dir.to_str().unwrap()),
-            registry,
-            ScriptHost::empty(),
-            from_client2,
-            to_client2,
+        assert!(
+            store.dir(&world.slug).join("col_0_0.bin.gz").exists(),
+            "the edited column was written"
         );
-        let handle2 = thread::spawn(move || server2.run());
-        to_server2
-            .send(ClientMessage::RequestChunk { pos: ChunkPos::new(0, 0) })
-            .unwrap();
-        let deadline2 = Instant::now() + Duration::from_secs(10);
-        let mut verified = false;
-        while Instant::now() < deadline2 && !verified {
-            match from_server2.recv_timeout(Duration::from_millis(200)) {
-                Ok(Msg::ChunkData { blocks, .. }) => {
-                    let index = (70 / 16) * 4096 + (70 % 16) * 256 + 5 * 16 + 5;
-                    assert_eq!(blocks[index], 4, "edited block must survive reload");
-                    verified = true;
-                }
-                Ok(_) => {}
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(_) => panic!("server hung up"),
+        let meta = store.read_meta(&world.slug).expect("descriptor survives");
+        let player = meta.player.expect("the player's position was recorded");
+        assert_eq!(player.position, [1.0, 90.0, 2.0]);
+        assert_eq!(
+            meta.game_mode,
+            GameMode::Survival,
+            "a mode changed in game is what the world reopens in"
+        );
+
+        // Reopening must hand back the edited block, not a freshly generated one.
+        let harness = Harness::start(&root);
+        harness.send(ClientMessage::OpenWorld {
+            slug: world.slug.clone(),
+        });
+        let spawn = harness.wait_for("world ready", |m| match m {
+            Msg::WorldReady { spawn, .. } => Some(*spawn),
+            _ => None,
+        });
+        assert_eq!(spawn, [1.0, 90.0, 2.0], "reopening resumes where we left off");
+        harness.send(ClientMessage::RequestChunk {
+            pos: ChunkPos::new(0, 0),
+        });
+        harness.wait_for("reloaded column", |m| match m {
+            Msg::ChunkData { blocks, .. } => {
+                let index = (70 / 16) * 4096 + (70 % 16) * 256 + 5 * 16 + 5;
+                assert_eq!(blocks[index], 4, "the edit survived a restart");
+                Some(())
             }
-        }
-        assert!(verified, "chunk not reloaded");
-        to_server2.send(ClientMessage::Shutdown).unwrap();
-        handle2.join().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
+            _ => None,
+        });
+        harness.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn worlds_can_be_swapped_without_restarting_the_server() {
+        let root = temp_root("swap");
+        let store = WorldStore::new(&root);
+        let first = store.create("First", 11, GameMode::Creative).unwrap();
+        let second = store.create("Second", 22, GameMode::Survival).unwrap();
+
+        let harness = Harness::start(&root);
+        harness.send(ClientMessage::OpenWorld {
+            slug: first.slug.clone(),
+        });
+        let seed = harness.wait_for("first world", |m| match m {
+            Msg::WorldReady { seed, .. } => Some(*seed),
+            _ => None,
+        });
+        assert_eq!(seed, 11);
+
+        harness.send(ClientMessage::OpenWorld {
+            slug: second.slug.clone(),
+        });
+        // Closing the old world must come before the new one is announced, or a
+        // client would apply the new spawn and then be told the world went away.
+        harness.wait_for("first world closed", |m| {
+            matches!(m, Msg::WorldClosed).then_some(())
+        });
+        let seed = harness.wait_for("second world", |m| match m {
+            Msg::WorldReady { seed, .. } => Some(*seed),
+            _ => None,
+        });
+        assert_eq!(seed, 22, "the second world's seed is in force");
+
+        harness.send(ClientMessage::LeaveWorld);
+        harness.wait_for("left", |m| matches!(m, Msg::WorldClosed).then_some(()));
+        harness.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opening_a_world_that_is_not_there_is_reported_not_fatal() {
+        let root = temp_root("missing");
+        let harness = Harness::start(&root);
+        harness.send(ClientMessage::OpenWorld {
+            slug: "nowhere".to_string(),
+        });
+        let text = harness.wait_for("notice", |m| match m {
+            Msg::Notice { text } => Some(text.clone()),
+            _ => None,
+        });
+        assert!(text.contains("nowhere"), "the notice names the world: {text}");
+        // The server has to still be alive and able to open a real world.
+        let world = WorldStore::new(&root)
+            .create("Real", 7, GameMode::Creative)
+            .unwrap();
+        harness.send(ClientMessage::OpenWorld { slug: world.slug });
+        harness.wait_for("world ready", |m| {
+            matches!(m, Msg::WorldReady { .. }).then_some(())
+        });
+        harness.stop();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -49,10 +49,18 @@ fn main() -> Result<()> {
     lympha_core::logging::init();
     let root = find_resource_root();
     tracing::info!(root = %root.display(), "resource root");
-    let config_path = std::env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("config.toml"));
+    // `lympha [config.toml] [--world <name>]`. Naming a world skips the menu,
+    // which is what a shortcut on the desktop wants to do.
+    let mut config_path: Option<PathBuf> = None;
+    let mut open_world: Option<String> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--world" | "-w" => open_world = args.next(),
+            other => config_path = Some(PathBuf::from(other)),
+        }
+    }
+    let config_path = config_path.unwrap_or_else(|| root.join("config.toml"));
     let mut config = EngineConfig::load_or_create(&config_path).with_context(|| {
         format!("config `{}`", config_path.display())
     })?;
@@ -127,6 +135,11 @@ fn main() -> Result<()> {
             server.run();
         })
         .context("failed to spawn server thread")?;
+
+    if let Some(slug) = open_world {
+        tracing::info!(world = %slug, "opening world from the command line");
+        let _ = to_server.send(ClientMessage::OpenWorld { slug });
+    }
 
     let client_result = Client::run(
         config,

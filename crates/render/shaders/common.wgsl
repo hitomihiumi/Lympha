@@ -26,6 +26,10 @@ struct Uniforms {
     params: vec4<f32>,
     // xyz block coordinate of the voxel window corner.
     world_origin: vec4<f32>,
+    // xyz size of the voxel window in blocks.
+    world_size: vec4<f32>,
+    // x screen-space water reflections on/off. The rest is spare.
+    toggles: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -51,7 +55,10 @@ const SHADOW_SOFT_DISTANCE: f32 = 28.0;
 // this is deliberately wider.
 const SUN_SPREAD: f32 = 0.05;
 // A ray this dim is treated as fully blocked, which ends the walk early.
-const SHADOW_CUTOFF: f32 = 0.02;
+const SHADOW_CUTOFF: f32 = 0.035;
+// How far two probe rays may disagree before the rest of the disc is worth
+// casting. Below this the pixel is uniformly lit or uniformly shaded.
+const SHADOW_AGREEMENT: f32 = 0.06;
 // Cross-shaped blocks (grass tufts, flowers) carry this instead of a face index.
 const NORMAL_FOLIAGE: u32 = 6u;
 
@@ -141,14 +148,21 @@ fn sky_radiance(dir: vec3<f32>) -> vec3<f32> {
 
 // The voxel window stores how much of a light ray each block swallows, as
 // (y, x, z). Outside the window counts as clear: the world simply is not known
-// there, and guessing solid would put a shadow wall at the edge of the window.
+// there, and guessing solid would put a shadow wall at the window edge.
+//
+// The window scrolls rather than moving its contents, so a block always lives at
+// its world position wrapped by the window size. Walking one chunk east only
+// overwrites the strip that just fell off the west side; everything already
+// uploaded stays exactly where it is.
 fn voxel_opacity(pos: vec3<i32>) -> f32 {
-    let dim = vec3<i32>(textureDimensions(world_tex));
-    let q = vec3<i32>(pos.y, pos.x, pos.z) - vec3<i32>(u.world_origin.yxz);
-    if (any(q < vec3<i32>(0)) || any(q >= dim)) {
+    let origin = vec3<i32>(u.world_origin.xyz);
+    let size = vec3<i32>(u.world_size.xyz);
+    let local = pos - origin;
+    if (any(local < vec3<i32>(0)) || any(local >= size)) {
         return 0.0;
     }
-    return f32(textureLoad(world_tex, q, 0).x) * (1.0 / 255.0);
+    let wrapped = ((pos % size) + size) % size;
+    return f32(textureLoad(world_tex, wrapped.yxz, 0).x) * (1.0 / 255.0);
 }
 
 // Amanatides-Woo traversal towards the sun, returning how much light survives.
@@ -203,7 +217,14 @@ fn trace_sun(p0: vec3<f32>, dir: vec3<f32>, max_dist: f32) -> f32 {
 // turned away from the sun, and a point the sky light says is sealed off from
 // the sky. The last one is what makes caves free - underground there is nothing
 // worth tracing.
-fn sun_shadow(world_pos: vec3<f32>, normal: vec3<f32>, ndotl: f32, sky: f32, dist: f32) -> f32 {
+fn sun_shadow(
+    world_pos: vec3<f32>,
+    normal: vec3<f32>,
+    ndotl: f32,
+    sky: f32,
+    dist: f32,
+    tap_budget: i32,
+) -> f32 {
     // Every rejected case has another factor that already zeroes the sun term,
     // so full visibility is the safe answer for all of them.
     if (u.params.x < 0.5 || ndotl <= 0.0 || sky <= 0.004 || u.sun_color.w <= 0.02) {
@@ -235,24 +256,37 @@ fn sun_shadow(world_pos: vec3<f32>, normal: vec3<f32>, ndotl: f32, sky: f32, dis
             taps = 2;
         }
     }
+    // A caller that cannot show a penumbra anyway pays for fewer rays. Water is
+    // the case that matters: its surface is already moving, and it is the one
+    // surface that can fill the whole screen at a grazing angle.
+    taps = min(taps, max(tap_budget, 1));
     // Rotating the tap pattern per small world cell breaks the banding a fixed
     // pattern would leave. Anchored in world space rather than screen space, so
     // it stays put instead of crawling when the camera moves.
     let rotation = hash13(floor(world_pos * 12.0)) * 6.2831853;
 
+    // Spreading the direction rather than the origin is what gives contact
+    // hardening for free: rays that travel further before hitting something have
+    // drifted further apart, so a distant occluder blurs and one touching the
+    // surface stays sharp. Golden angle keeps any number of taps evenly spread.
     var sum = 0.0;
+    var probes = 0;
     for (var i = 0; i < taps; i = i + 1) {
-        // Golden angle: any number of taps stays evenly spread over the disc.
         let angle = rotation + f32(i) * 2.3999632;
         let radius = sqrt((f32(i) + 0.5) / f32(taps)) * SUN_SPREAD;
-        // Spreading the direction rather than the origin is what gives contact
-        // hardening for free: rays that travel further before hitting something
-        // have drifted further apart, so a distant occluder blurs and one
-        // touching the surface stays sharp.
         let ray = normalize(to_sun + tangent * (cos(angle) * radius) + bitangent * (sin(angle) * radius));
-        sum = sum + trace_sun(p0, ray, u.sun_dir.w);
+        let visible = trace_sun(p0, ray, u.sun_dir.w);
+        sum = sum + visible;
+        probes = probes + 1;
+        // Two probes that agree mean the whole disc sees the same thing, so the
+        // rest of the taps would only confirm it. They are worth casting on a
+        // penumbra edge, which is exactly where the probes disagree. Most of the
+        // screen is not an edge, so this is most of the cost.
+        if (probes == 2 && abs(sum * 0.5 - visible) < SHADOW_AGREEMENT) {
+            break;
+        }
     }
-    return mix(1.0, sum / f32(taps), fade);
+    return mix(1.0, sum / f32(probes), fade);
 }
 
 // Torch falloff. Block light arrives as level/15; the exponential curve keeps a
@@ -281,21 +315,27 @@ fn lantern_light(world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
     return LANTERN_COLOR * strength * attenuation * ndotl;
 }
 
-// Full surface lighting. `albedo` is linear, straight off the atlas.
-fn shade_surface(
+// How much the sun faces this surface, foliage included.
+fn surface_ndotl(normal: vec3<f32>, foliage: f32) -> f32 {
+    let raw = dot(normal, sun_direction());
+    // Foliage is a flat billboard with no real normal, so it is lit from both
+    // sides and only weakly directional.
+    return mix(max(raw, 0.0), 0.45 + 0.35 * abs(raw), foliage);
+}
+
+/// Full surface lighting with the shadow term already known.
+///
+/// Split out because water needs the same shadow for its diffuse and for its
+/// specular glint, and tracing it twice was doubling the cost of every water
+/// pixel on screen.
+fn shade_surface_shadowed(
     albedo: vec3<f32>,
     world_pos: vec3<f32>,
     normal: vec3<f32>,
     light: VertexLight,
-    dist: f32,
+    ndotl: f32,
+    shadow: f32,
 ) -> vec3<f32> {
-    let to_sun = sun_direction();
-    let raw_ndotl = dot(normal, to_sun);
-    // Foliage is a flat billboard with no real normal, so it is lit from both
-    // sides and only weakly directional.
-    let ndotl = mix(max(raw_ndotl, 0.0), 0.45 + 0.35 * abs(raw_ndotl), light.foliage);
-    let shadow = sun_shadow(world_pos, normal, ndotl, light.sky, dist);
-
     // Sky light gates every daylight term: roofed over means no sun and no sky.
     let sun = u.sun_color.rgb * u.sun_color.w * ndotl * shadow * light.sky;
     // Upward faces see more of the sky dome than downward ones.
@@ -309,6 +349,19 @@ fn shade_surface(
     let occluded = (ambient + torch + lantern + CAVE_FLOOR) * light.ao;
     let direct = sun * mix(1.0, light.ao, 0.3);
     return albedo * (direct + occluded) + albedo * light.emissive * EMISSIVE_GAIN;
+}
+
+// Full surface lighting. `albedo` is linear, straight off the atlas.
+fn shade_surface(
+    albedo: vec3<f32>,
+    world_pos: vec3<f32>,
+    normal: vec3<f32>,
+    light: VertexLight,
+    dist: f32,
+) -> vec3<f32> {
+    let ndotl = surface_ndotl(normal, light.foliage);
+    let shadow = sun_shadow(world_pos, normal, ndotl, light.sky, dist, 4);
+    return shade_surface_shadowed(albedo, world_pos, normal, light, ndotl, shadow);
 }
 
 // Distance haze. Above water it blends into the sky along the view ray, so the

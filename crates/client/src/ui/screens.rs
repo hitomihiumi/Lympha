@@ -7,6 +7,9 @@
 
 use egui::{Context, Ui};
 
+use lympha_core::worlds::GameMode;
+
+use super::chat::Source;
 use super::inventory::{BACKPACK_COLUMNS, BACKPACK_SLOTS, DragPayload, HOTBAR_SLOTS, SlotRef};
 use super::widgets::{self, Overlay, Slot};
 use super::{Screen, Settings, UiAction, UiContext, UiState};
@@ -17,6 +20,10 @@ const SLOT_SIZE: f32 = 46.0;
 const PALETTE_SLOT_SIZE: f32 = 38.0;
 /// Cell size in the on-screen hotbar.
 const HUD_SLOT_SIZE: f32 = 44.0;
+/// Width of the world list and the world creation form.
+const WORLD_PANEL_WIDTH: f32 = 420.0;
+/// Chat lines drawn at once while the log is closed.
+const CHAT_VISIBLE_LINES: usize = 8;
 
 // ------------------------------------------------------------------ main menu
 
@@ -43,12 +50,162 @@ pub fn main_menu(ui: &mut Ui, cx: &UiContext<'_>, state: &mut UiState) {
     });
 
     if play {
-        state.close_all();
+        state.push(Screen::Worlds);
     } else if settings {
         state.push(Screen::Settings);
     } else if quit {
         state.request(UiAction::Quit);
     }
+}
+
+// ------------------------------------------------------------------- worlds
+
+fn describe_world(cx: &UiContext<'_>, entry: &lympha_core::worlds::WorldEntry) -> String {
+    let mode = match entry.meta.game_mode {
+        GameMode::Survival => cx.loc.t("menu.survival"),
+        GameMode::Creative => cx.loc.t("menu.creative"),
+    };
+    format!("{mode} · {} {}", cx.loc.t("ui.seed"), entry.meta.seed)
+}
+
+/// The list of saved worlds: pick one, make one, or delete one.
+pub fn worlds(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState) {
+    let theme = state.theme;
+    let mut open: Option<String> = None;
+    let mut delete: Option<String> = None;
+    let mut create = false;
+    let entries = state.worlds.clone();
+
+    let response = Overlay::new("lympha-worlds")
+        .width(WORLD_PANEL_WIDTH)
+        .show(ctx, &theme, |ui| {
+            widgets::heading(ui, &theme, cx.loc.t("menu.worlds"));
+            if entries.is_empty() {
+                widgets::hint(ui, &theme, cx.loc.t("menu.no_worlds"));
+                ui.add_space(8.0);
+            }
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    for entry in &entries {
+                        theme.group_frame().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(&entry.meta.name)
+                                            .color(theme.text)
+                                            .strong(),
+                                    );
+                                    widgets::hint(ui, &theme, &describe_world(cx, entry));
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .button(egui::RichText::new("×").color(theme.danger))
+                                            .on_hover_text(cx.loc.t("menu.delete"))
+                                            .clicked()
+                                        {
+                                            delete = Some(entry.slug.clone());
+                                        }
+                                        if ui.button(cx.loc.t("menu.play")).clicked() {
+                                            open = Some(entry.slug.clone());
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                });
+            ui.add_space(10.0);
+            create = widgets::menu_button_primary(ui, &theme, cx.loc.t("menu.new_world"));
+        });
+
+    if let Some(slug) = open {
+        state.request(UiAction::OpenWorld { slug });
+    } else if let Some(slug) = delete {
+        state.request(UiAction::DeleteWorld { slug });
+    } else if create {
+        state.new_world_name = cx.loc.t("menu.default_world_name").to_string();
+        state.new_world_seed.clear();
+        state.push(Screen::CreateWorld);
+    } else if response.dismissed {
+        state.pop();
+    }
+}
+
+/// The form for a new world: a name, an optional seed, and the rules.
+pub fn create_world(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState) {
+    let theme = state.theme;
+    let mut create = false;
+    let mut name = std::mem::take(&mut state.new_world_name);
+    let mut seed = std::mem::take(&mut state.new_world_seed);
+    let mut mode = state.new_world_mode;
+
+    let response = Overlay::new("lympha-create-world")
+        .width(WORLD_PANEL_WIDTH)
+        .show(ctx, &theme, |ui| {
+            widgets::heading(ui, &theme, cx.loc.t("menu.new_world"));
+            widgets::row(ui, &theme, cx.loc.t("menu.world_name"), |ui| {
+                ui.add(egui::TextEdit::singleline(&mut name).desired_width(200.0));
+            });
+            widgets::row(ui, &theme, cx.loc.t("menu.world_seed"), |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut seed)
+                        .hint_text(cx.loc.t("menu.seed_hint"))
+                        .desired_width(200.0),
+                );
+            });
+            widgets::row(ui, &theme, cx.loc.t("menu.game_mode"), |ui| {
+                ui.selectable_value(&mut mode, GameMode::Survival, cx.loc.t("menu.survival"));
+                ui.selectable_value(&mut mode, GameMode::Creative, cx.loc.t("menu.creative"));
+            });
+            ui.add_space(6.0);
+            widgets::hint(
+                ui,
+                &theme,
+                match mode {
+                    GameMode::Survival => cx.loc.t("menu.survival_hint"),
+                    GameMode::Creative => cx.loc.t("menu.creative_hint"),
+                },
+            );
+            ui.add_space(10.0);
+            create = widgets::menu_button_primary(ui, &theme, cx.loc.t("menu.create"));
+        });
+
+    state.new_world_name = name;
+    state.new_world_seed = seed;
+    state.new_world_mode = mode;
+
+    if create {
+        // A seed that is not a number is used as text, so "hello" is a seed the
+        // same way it is in every other voxel game.
+        let typed = state.new_world_seed.trim();
+        let seed = if typed.is_empty() {
+            None
+        } else {
+            Some(typed.parse::<u64>().unwrap_or_else(|_| text_seed(typed)))
+        };
+        state.request(UiAction::CreateWorld {
+            name: state.new_world_name.trim().to_string(),
+            seed,
+            game_mode: state.new_world_mode,
+        });
+    } else if response.dismissed {
+        state.pop();
+    }
+}
+
+/// Turn a typed seed into a number, so any text is a usable seed.
+fn text_seed(text: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in text.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 // ---------------------------------------------------------------- pause (Esc)
@@ -86,8 +243,9 @@ pub fn pause(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState) {
     } else if settings {
         state.push(Screen::Settings);
     } else if to_main {
-        state.close_all();
-        state.push(Screen::MainMenu);
+        // The world is saved and closed by the server; the client goes back to
+        // the menu when it hears that it happened.
+        state.request(UiAction::LeaveWorld);
     }
 }
 
@@ -135,6 +293,12 @@ pub fn settings(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState, settings
                 );
             }
             widgets::toggle_row(ui, &theme, cx.loc.t("ui.bloom"), &mut settings.bloom);
+            widgets::toggle_row(
+                ui,
+                &theme,
+                cx.loc.t("ui.reflections"),
+                &mut settings.reflections,
+            );
             widgets::slider_row(
                 ui,
                 &theme,
@@ -379,13 +543,91 @@ fn palette(ui: &mut Ui, cx: &UiContext<'_>, state: &mut UiState) {
 // ------------------------------------------------------------------------ HUD
 
 /// Permanent on-screen elements: hotbar, crosshair and the debug panel.
-pub fn hud(ctx: &Context, cx: &UiContext<'_>, state: &UiState) {
+pub fn hud(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState) {
     hotbar(ctx, cx, state);
-    if state.is_gameplay() {
+    if state.world_has_input() {
         crosshair(ctx, state);
     }
     if state.show_debug {
         debug_panel(ctx, cx, state);
+    }
+    chat_overlay(ctx, cx, state);
+}
+
+/// The chat log, and its input line when open.
+///
+/// Drawn as an area rather than a panel so it floats over the world without
+/// taking a slice of the screen away from it.
+fn chat_overlay(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState) {
+    let theme = state.theme;
+    if !state.chat.open && state.chat.visible().next().is_none() {
+        return;
+    }
+    let mut submitted: Option<String> = None;
+    egui::Area::new(egui::Id::new("lympha-chat"))
+        .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(14.0, -96.0))
+        .interactable(state.chat.open)
+        .show(ctx, |ui| {
+            ui.set_max_width(560.0);
+            let lines: Vec<(String, egui::Color32)> = state
+                .chat
+                .visible()
+                .map(|line| {
+                    let color = match line.source {
+                        Source::Player => theme.text,
+                        Source::Reply => theme.text_dim,
+                        Source::Error => theme.danger,
+                        Source::System => theme.accent,
+                    };
+                    (line.text.clone(), color)
+                })
+                .collect();
+            let shown = if state.chat.open {
+                lines.as_slice()
+            } else {
+                let start = lines.len().saturating_sub(CHAT_VISIBLE_LINES);
+                &lines[start..]
+            };
+            if !shown.is_empty() {
+                theme.panel_frame().show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(220.0)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for (text, color) in shown {
+                                ui.label(egui::RichText::new(text).color(*color).size(13.0));
+                            }
+                        });
+                });
+            }
+            if state.chat.open {
+                ui.add_space(4.0);
+                theme.panel_frame().show(ui, |ui| {
+                    let field = ui.add(
+                        egui::TextEdit::singleline(&mut state.chat.input)
+                            .desired_width(520.0)
+                            .hint_text(cx.loc.t("ui.chat_hint")),
+                    );
+                    if std::mem::take(&mut state.chat.focus_requested) {
+                        field.request_focus();
+                    }
+                    // A single-line field loses focus on Enter, which is the
+                    // only reliable way egui reports a submit.
+                    if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submitted = Some(state.chat.input.clone());
+                    } else if field.lost_focus() {
+                        // Clicking elsewhere closes chat rather than leaving a
+                        // dead input line swallowing the keyboard.
+                        state.chat.close();
+                    }
+                });
+            }
+        });
+    if submitted.is_some() {
+        if let Some(line) = state.chat.submit() {
+            state.pending_chat = Some(line);
+        }
+        state.chat.close();
     }
 }
 

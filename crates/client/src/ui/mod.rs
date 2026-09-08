@@ -13,6 +13,8 @@
 //! opened from. Adding a screen means one [`Screen`] variant, one function in
 //! [`screens`] and one arm in [`draw`].
 
+pub mod chat;
+pub mod commands;
 pub mod icons;
 pub mod inventory;
 pub mod screens;
@@ -22,9 +24,11 @@ pub mod widgets;
 use crossbeam_channel::Sender;
 use lympha_core::config::EngineConfig;
 use lympha_core::localization::Localization;
+use lympha_core::worlds::{GameMode, WorldEntry};
 use lympha_protocol::ClientMessage;
 use lympha_world::block::BlockRegistry;
 
+pub use chat::Chat;
 pub use icons::BlockIcons;
 pub use inventory::{Inventory, ItemStack, SlotRef};
 pub use theme::Theme;
@@ -34,6 +38,10 @@ pub use theme::Theme;
 pub enum Screen {
     /// Start screen, shown before entering the world.
     MainMenu,
+    /// The list of saved worlds.
+    Worlds,
+    /// The form for making a new world.
+    CreateWorld,
     /// Esc menu over a running game.
     Pause,
     /// Settings, reachable from both the main menu and pause.
@@ -47,10 +55,38 @@ pub enum Screen {
 /// Anything the UI can change directly, it changes directly through `&mut` —
 /// this enum only carries requests that need resources unavailable inside the
 /// egui closure, such as the winit event loop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum UiAction {
     /// Close the game.
     Quit,
+    /// Load a saved world by directory name.
+    OpenWorld { slug: String },
+    /// Make a new world. A seed of `None` means pick one.
+    CreateWorld {
+        name: String,
+        seed: Option<u64>,
+        game_mode: GameMode,
+    },
+    /// Delete a saved world, permanently.
+    DeleteWorld { slug: String },
+    /// Save the open world and go back to the menu.
+    LeaveWorld,
+    /// Re-read the saves directory.
+    RefreshWorlds,
+    /// Set the time of day, 0..1.
+    SetTime(f32),
+    /// Write every changed column now.
+    SaveWorld,
+    /// Move the player.
+    Teleport([f32; 3]),
+    /// Go back to where the world started.
+    GoToSpawn,
+    /// Switch the rules of play.
+    SetGameMode(GameMode),
+    /// Put blocks into the inventory.
+    Give { block: u16, count: u16 },
+    /// Empty the chat log.
+    ClearChat,
 }
 
 /// Player-facing settings edited by the settings screen.
@@ -65,6 +101,9 @@ pub struct Settings {
     pub shadows: bool,
     /// Traced penumbra instead of a hard edge. Costs several rays per pixel.
     pub soft_shadows: bool,
+    /// Screen-space reflections on water. Water without them still reflects the
+    /// sky, and costs about as much as any other surface.
+    pub reflections: bool,
     /// Overall brightness applied before the tonemap. 1.0 is neutral.
     pub exposure: f32,
     /// Glow around bright surfaces. Costs a short chain of half-size passes.
@@ -87,6 +126,7 @@ impl Settings {
             vsync: config.window.vsync,
             shadows: true,
             soft_shadows: true,
+            reflections: true,
             exposure: 1.0,
             bloom: true,
             lantern: 0.5,
@@ -115,6 +155,8 @@ pub struct StatsSnapshot {
     pub pitch_degrees: f32,
     pub seed: u64,
     pub world_height: u32,
+    /// Time of day, 0..1, so `/time` can report it.
+    pub day_fraction: f32,
 }
 
 /// Everything a screen may read but must not own.
@@ -164,6 +206,29 @@ pub struct UiState {
     pub palette_query: String,
     /// Last tick rate sent to the server, so a slider drag does not spam it.
     pub sent_tick_rate: u32,
+    /// The chat log and its input line.
+    pub chat: Chat,
+    /// A line submitted this frame, waiting for the client to run it.
+    ///
+    /// Drawing cannot run a command itself: the command context borrows fields
+    /// of this very struct, and the client is where the result is applied.
+    pub pending_chat: Option<String>,
+    /// Saved worlds as last read from disk.
+    pub worlds: Vec<WorldEntry>,
+    /// Set when the list on disk may have changed and needs re-reading.
+    pub worlds_dirty: bool,
+    /// Name of the world being played, for the title and for `/seed`.
+    pub world_name: String,
+    /// Rules currently in force.
+    pub game_mode: GameMode,
+    /// Whether a world is open. Gameplay screens and commands depend on it.
+    pub in_world: bool,
+    /// Draft name for the world being created.
+    pub new_world_name: String,
+    /// Draft seed. Empty means pick one at random.
+    pub new_world_seed: String,
+    /// Draft game mode.
+    pub new_world_mode: GameMode,
 }
 
 impl UiState {
@@ -177,7 +242,40 @@ impl UiState {
             show_debug: false,
             palette_query: String::new(),
             sent_tick_rate: tick_rate,
+            chat: Chat::new(),
+            pending_chat: None,
+            worlds: Vec::new(),
+            worlds_dirty: true,
+            world_name: String::new(),
+            game_mode: GameMode::default(),
+            in_world: false,
+            new_world_name: String::new(),
+            new_world_seed: String::new(),
+            new_world_mode: GameMode::default(),
         }
+    }
+
+    /// Whether the world should be taking the mouse and the movement keys.
+    ///
+    /// Distinct from [`UiState::is_gameplay`]: chat leaves the world on screen
+    /// and running, but the keyboard belongs to the input line while it is open.
+    pub fn world_has_input(&self) -> bool {
+        self.is_gameplay() && !self.chat.open
+    }
+
+    /// Run one line of chat, printing whatever it has to say.
+    ///
+    /// Returns the actions it asked for; the client is what carries them out.
+    pub fn run_chat_line(&mut self, line: &str, cx: &commands::CommandContext<'_>) -> Vec<UiAction> {
+        self.chat.push(chat::Source::Player, line);
+        let outcome = commands::run(line, cx);
+        for reply in outcome.replies {
+            self.chat.say(reply);
+        }
+        for error in outcome.errors {
+            self.chat.error(error);
+        }
+        outcome.actions
     }
 
     /// Topmost screen, or `None` when the player is in the world.
@@ -191,7 +289,13 @@ impl UiState {
     }
 
     /// Open a screen on top of the current one.
+    ///
+    /// Opening the world list marks it for a re-read, so a world created or
+    /// deleted elsewhere shows up without a restart.
     pub fn push(&mut self, screen: Screen) {
+        if screen == Screen::Worlds {
+            self.worlds_dirty = true;
+        }
         if self.stack.last() != Some(&screen) {
             self.stack.push(screen);
         }
@@ -227,6 +331,12 @@ impl UiState {
     /// In the world it opens pause; inside a screen it goes one level back; on
     /// the main menu it does nothing, so the game is never closed by accident.
     pub fn on_escape(&mut self) {
+        // Chat first: it is an overlay, so escape closes it before it touches
+        // the screen stack underneath.
+        if self.chat.open {
+            self.chat.close();
+            return;
+        }
         match self.stack.last() {
             None => self.push(Screen::Pause),
             Some(Screen::MainMenu) => {}
@@ -255,13 +365,15 @@ pub fn draw(ui: &mut egui::Ui, cx: &UiContext<'_>, state: &mut UiState, settings
 
     // The HUD lives under every screen except the main menu, so the hotbar stays
     // visible while the inventory or pause is open.
-    if state.screen() != Some(Screen::MainMenu) {
+    if state.in_world {
         screens::hud(&ctx, cx, state);
     }
 
     match state.screen() {
         None => {}
         Some(Screen::MainMenu) => screens::main_menu(ui, cx, state),
+        Some(Screen::Worlds) => screens::worlds(&ctx, cx, state),
+        Some(Screen::CreateWorld) => screens::create_world(&ctx, cx, state),
         Some(Screen::Pause) => screens::pause(&ctx, cx, state),
         Some(Screen::Settings) => screens::settings(&ctx, cx, state, settings),
         Some(Screen::Inventory) => screens::inventory(&ctx, cx, state),
@@ -343,6 +455,7 @@ mod tests {
             pitch_degrees: -5.0,
             seed: 20260830,
             world_height: 256,
+            day_fraction: 0.25,
         };
         let ctx = egui::Context::default();
         let mut state = UiState::new(&registry, 20);
@@ -350,6 +463,8 @@ mod tests {
 
         for screen in [
             Some(Screen::MainMenu),
+            Some(Screen::Worlds),
+            Some(Screen::CreateWorld),
             Some(Screen::Pause),
             Some(Screen::Settings),
             Some(Screen::Inventory),
@@ -357,6 +472,9 @@ mod tests {
         ] {
             state.stack = screen.into_iter().collect();
             state.show_debug = true;
+            state.in_world = screen != Some(Screen::MainMenu);
+            state.chat.open = screen.is_none();
+            state.chat.say("a line in the log");
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::pos2(0.0, 0.0),
@@ -379,6 +497,62 @@ mod tests {
             // and epaint panics if one is dropped unhandled.
             output.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn chat_takes_the_keyboard_without_closing_the_world() {
+        // Chat is an overlay: the world stays on screen and keeps running, but
+        // the movement keys and the mouse belong to the input line.
+        let mut state = state();
+        state.close_all();
+        assert!(state.is_gameplay() && state.world_has_input());
+        state.chat.open_with("/");
+        assert!(
+            state.is_gameplay(),
+            "the world is still the active screen"
+        );
+        assert!(!state.world_has_input(), "but it no longer has the keyboard");
+        state.on_escape();
+        assert!(!state.chat.open, "escape closes chat first");
+        assert!(
+            state.is_gameplay(),
+            "and does not also open the pause menu"
+        );
+    }
+
+    #[test]
+    fn a_chat_line_is_logged_with_whatever_it_replies() {
+        let registry = BlockRegistry::builtin();
+        let mut state = state();
+        let context = commands::CommandContext {
+            registry: &registry,
+            game_mode: GameMode::Creative,
+            world_name: "Test",
+            seed: 99,
+            position: [0.0; 3],
+            day_fraction: 0.25,
+            fps: 60.0,
+            tps: 20.0,
+            in_world: true,
+        };
+        let actions = state.run_chat_line("/seed", &context);
+        assert!(actions.is_empty());
+        let lines: Vec<String> = state.chat.visible().map(|l| l.text.clone()).collect();
+        assert_eq!(lines[0], "/seed", "what was typed is echoed");
+        assert!(lines[1].contains("99"), "and the answer follows: {lines:?}");
+
+        let actions = state.run_chat_line("/gamemode survival", &context);
+        assert_eq!(actions, vec![UiAction::SetGameMode(GameMode::Survival)]);
+    }
+
+    #[test]
+    fn opening_the_world_list_asks_for_a_fresh_read() {
+        // A world made or deleted from another screen has to show up without a
+        // restart, so entering the list always marks it stale.
+        let mut state = state();
+        state.worlds_dirty = false;
+        state.push(Screen::Worlds);
+        assert!(state.worlds_dirty);
     }
 
     #[test]

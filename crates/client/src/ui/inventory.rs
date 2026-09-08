@@ -20,13 +20,13 @@ pub const STACK_MAX: u16 = 64;
 /// Blocks placed in the hotbar on first launch.
 const DEFAULT_HOTBAR: [&str; HOTBAR_SLOTS] = [
     "stone",
+    "cobblestone",
     "dirt",
-    "grass",
     "sand",
-    "snow",
-    "slab_stone",
-    "fence_wood",
-    "tall_grass",
+    "planks",
+    "glass",
+    "stairs_wood",
+    "torch",
     "glowstone",
 ];
 
@@ -177,6 +177,48 @@ impl Inventory {
         self.set(slot, None);
     }
 
+    /// Put items in, filling part-full stacks of the same block first.
+    ///
+    /// Returns what did not fit, so a caller in survival can tell the player the
+    /// inventory is full rather than quietly destroying what they mined.
+    pub fn add(&mut self, block: u16, count: u16) -> u16 {
+        if block == 0 || count == 0 {
+            return 0;
+        }
+        let mut left = count;
+        // Topping up an existing stack first is what keeps the hotbar from
+        // filling with single items of something the player already has.
+        for slot in self.hotbar.iter_mut().chain(self.backpack.iter_mut()) {
+            if left == 0 {
+                return 0;
+            }
+            if let Some(stack) = slot {
+                if stack.block == block && stack.count < STACK_MAX {
+                    let room = STACK_MAX - stack.count;
+                    let moved = room.min(left);
+                    stack.count += moved;
+                    left -= moved;
+                }
+            }
+        }
+        for slot in self.hotbar.iter_mut().chain(self.backpack.iter_mut()) {
+            if left == 0 {
+                return 0;
+            }
+            if slot.is_none() {
+                let moved = STACK_MAX.min(left);
+                *slot = Some(ItemStack::new(block, moved));
+                left -= moved;
+            }
+        }
+        left
+    }
+
+    /// Whether the selected cell holds anything.
+    pub fn selected_count(&self) -> u16 {
+        self.hotbar[self.selected].map_or(0, |stack| stack.count)
+    }
+
     /// Spend one item from the selected cell.
     ///
     /// Never called in creative mode. This is the survival-mode hook: call it once
@@ -241,6 +283,41 @@ mod tests {
             Some(ItemStack::full(7)),
             "palette drop fills a full stack"
         );
+    }
+
+    #[test]
+    fn adding_items_tops_up_stacks_before_opening_new_ones() {
+        let mut inventory = inventory();
+        for slot in 0..HOTBAR_SLOTS {
+            inventory.set(SlotRef::Hotbar(slot), None);
+        }
+        inventory.set(SlotRef::Hotbar(3), Some(ItemStack::new(9, STACK_MAX - 10)));
+        assert_eq!(inventory.add(9, 4), 0, "it all fits");
+        assert_eq!(
+            inventory.get(SlotRef::Hotbar(3)).unwrap().count,
+            STACK_MAX - 6,
+            "the part-full stack grew instead of a new one opening"
+        );
+        assert_eq!(inventory.add(9, 20), 0);
+        assert_eq!(
+            inventory.get(SlotRef::Hotbar(3)).unwrap().count,
+            STACK_MAX,
+            "the first stack filled up"
+        );
+        assert_eq!(inventory.get(SlotRef::Hotbar(0)).unwrap().count, 14);
+    }
+
+    #[test]
+    fn a_full_inventory_reports_what_did_not_fit() {
+        let mut inventory = inventory();
+        for slot in 0..HOTBAR_SLOTS {
+            inventory.set(SlotRef::Hotbar(slot), Some(ItemStack::new(1, STACK_MAX)));
+        }
+        for slot in 0..BACKPACK_SLOTS {
+            inventory.set(SlotRef::Backpack(slot), Some(ItemStack::new(1, STACK_MAX)));
+        }
+        assert_eq!(inventory.add(2, 5), 5, "nowhere for a different block to go");
+        assert_eq!(inventory.add(1, 5), 5, "and the matching stacks are full");
     }
 
     #[test]

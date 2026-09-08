@@ -18,6 +18,7 @@ use lympha_render::{Renderer, UiFrame, UiLayer};
 use lympha_world::block::BlockRegistry;
 use lympha_world::{BlockPos, WorldHeight};
 use render_world::RenderWorld;
+use lympha_core::worlds::{WorldStore, random_seed};
 use ui::{Screen, Settings, StatsSnapshot, UiAction, UiState};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -88,6 +89,14 @@ pub struct Client {
     auto_dig_at_ms: Option<u64>,
     auto_dig_done: bool,
     atlas_rgba: Option<Vec<u8>>,
+    /// Saved worlds on disk. The menu reads it; the server owns their contents.
+    worlds: WorldStore,
+    /// Where the open world says the player starts, for `/spawn`.
+    world_spawn: Vec3,
+    /// Bedrock, which survival refuses to break.
+    bedrock_id: Option<u16>,
+    /// Last position reported to the server, so it is not told every frame.
+    last_position_report: Instant,
 }
 
 impl Client {
@@ -129,6 +138,7 @@ impl Client {
         let settings = Settings::from_config(&config);
         let ui = UiState::new(&registry, settings.tick_rate);
         let water_id = registry.by_name("water").map_or(u16::MAX, |id| id.0);
+        let bedrock_id = registry.by_name("bedrock").map(|id| id.0);
         let auto_dig_at_ms = std::env::var("LYMPHA_AUTO_DIG_MS")
             .ok()
             .and_then(|value| value.parse::<u64>().ok());
@@ -182,7 +192,156 @@ impl Client {
             auto_dig_at_ms,
             auto_dig_done: false,
             atlas_rgba,
+            worlds: WorldStore::new(&config.world.save_dir).with_default_seed(config.world.seed),
+            world_spawn: PLAYER_SPAWN,
+            bedrock_id: bedrock_id,
+            last_position_report: Instant::now(),
         }
+    }
+
+    /// Forget the loaded world on both sides of the renderer.
+    fn drop_world(&mut self) {
+        let height = WorldHeight::new(self.world_height_blocks)
+            .unwrap_or_else(|| WorldHeight::new(256).expect("256 is valid"));
+        self.render_world = RenderWorld::new(height, Arc::clone(&self.registry));
+        if let Some(renderer) = &mut self.renderer {
+            renderer.clear_sections();
+        }
+    }
+
+    /// Put the player somewhere and stop them falling from the last place.
+    fn place_player(&mut self, position: Vec3) {
+        self.player.body.position = position;
+        self.player.body.velocity = Vec3::ZERO;
+        self.player.on_ground = false;
+        self.camera.position = position + Vec3::new(0.0, EYE_HEIGHT, 0.0);
+    }
+
+    /// Carry out one thing the interface asked for.
+    ///
+    /// Returns false when the client should stop, which is the only case the
+    /// caller has to treat differently.
+    fn apply_action(&mut self, action: UiAction) -> bool {
+        match action {
+            UiAction::Quit => return false,
+            UiAction::OpenWorld { slug } => {
+                self.drop_world();
+                let _ = self.to_server.send(ClientMessage::OpenWorld { slug });
+            }
+            UiAction::CreateWorld {
+                name,
+                seed,
+                game_mode,
+            } => {
+                let seed = seed.unwrap_or_else(random_seed);
+                match self.worlds.create(&name, seed, game_mode) {
+                    Ok(entry) => {
+                        self.ui.worlds_dirty = true;
+                        self.drop_world();
+                        let _ = self.to_server.send(ClientMessage::OpenWorld { slug: entry.slug });
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "failed to create world");
+                        self.ui.chat.error(format!("could not create world: {error}"));
+                        self.ui.pop();
+                    }
+                }
+            }
+            UiAction::DeleteWorld { slug } => {
+                if let Err(error) = self.worlds.delete(&slug) {
+                    tracing::error!(world = %slug, %error, "failed to delete world");
+                }
+                self.ui.worlds_dirty = true;
+            }
+            UiAction::LeaveWorld => {
+                self.report_position();
+                let _ = self.to_server.send(ClientMessage::LeaveWorld);
+            }
+            UiAction::RefreshWorlds => self.ui.worlds_dirty = true,
+            UiAction::SetTime(fraction) => {
+                self.day_fraction = fraction;
+                let _ = self.to_server.send(ClientMessage::SetTime { fraction });
+            }
+            UiAction::SaveWorld => {
+                let _ = self.to_server.send(ClientMessage::SaveNow);
+            }
+            UiAction::Teleport(target) => {
+                self.place_player(Vec3::new(target[0], target[1], target[2]));
+            }
+            UiAction::GoToSpawn => {
+                let spawn = self.world_spawn;
+                self.place_player(spawn);
+            }
+            UiAction::SetGameMode(mode) => {
+                self.ui.game_mode = mode;
+                if !mode.allows_flight() {
+                    self.settings.flying = false;
+                }
+                self.report_position();
+            }
+            UiAction::Give { block, count } => {
+                let left = self.ui.inventory.add(block, count);
+                if left > 0 {
+                    self.ui.chat.error(format!("{left} did not fit"));
+                }
+            }
+            UiAction::ClearChat => self.ui.chat = ui::Chat::new(),
+        }
+        true
+    }
+
+    /// Break the block being looked at, collecting it in survival.
+    ///
+    /// The pickup happens here rather than on the server's confirmation: the
+    /// server owns the world, but the inventory is the client's, and waiting
+    /// would drop the item if the player left before the round trip landed.
+    fn break_block(&mut self, pos: BlockPos) {
+        let block = self.render_world.block_at(pos);
+        if block == 0 {
+            return;
+        }
+        if self.ui.game_mode.uses_inventory() {
+            if Some(block) == self.bedrock_id {
+                self.ui.chat.error(self.loc.t("ui.unbreakable").to_string());
+                return;
+            }
+            let left = self.ui.inventory.add(block, 1);
+            if left > 0 {
+                self.ui.chat.error(self.loc.t("ui.inventory_full").to_string());
+                return;
+            }
+        }
+        let _ = self.to_server.send(ClientMessage::SetBlock { pos, block: 0 });
+    }
+
+    /// Place the selected block, spending it in survival.
+    fn place_block(&mut self, pos: BlockPos) {
+        let block = self.ui.inventory.selected_block();
+        if block == 0 || self.player.body.intersects_block(pos) {
+            return;
+        }
+        if self.ui.game_mode.uses_inventory() {
+            if self.ui.inventory.selected_count() == 0 {
+                return;
+            }
+            self.ui.inventory.consume_selected();
+        }
+        let _ = self.to_server.send(ClientMessage::SetBlock { pos, block });
+    }
+
+    /// Tell the server where the player is, so the world resumes there.
+    fn report_position(&mut self) {
+        if !self.ui.in_world {
+            return;
+        }
+        let position = self.player.body.position;
+        let _ = self.to_server.send(ClientMessage::PlayerMoved {
+            position: [position.x, position.y, position.z],
+            yaw: self.camera.yaw,
+            pitch: self.camera.pitch,
+            game_mode: self.ui.game_mode,
+        });
+        self.last_position_report = Instant::now();
     }
 
     fn drain_server_messages(&mut self) {
@@ -210,6 +369,45 @@ impl Client {
                 ServerMessage::TimeOfDay { fraction } => {
                     self.day_fraction = fraction;
                 }
+                ServerMessage::WorldReady {
+                    slug,
+                    name,
+                    seed,
+                    game_mode,
+                    spawn,
+                    yaw,
+                    pitch,
+                    day_fraction,
+                } => {
+                    tracing::info!(world = %slug, name = %name, seed, "entering world");
+                    self.world_seed = seed;
+                    self.day_fraction = day_fraction;
+                    self.ui.world_name = name;
+                    self.ui.game_mode = game_mode;
+                    self.ui.in_world = true;
+                    if !game_mode.allows_flight() {
+                        self.settings.flying = false;
+                    }
+                    self.world_spawn = Vec3::new(spawn[0], spawn[1], spawn[2]);
+                    let spawn = self.world_spawn;
+                    self.place_player(spawn);
+                    self.camera.yaw = yaw;
+                    self.camera.pitch = pitch;
+                    self.ui.close_all();
+                    self.ui.chat.system(format!(
+                        "{} · {game_mode}",
+                        self.ui.world_name
+                    ));
+                }
+                ServerMessage::WorldClosed => {
+                    tracing::info!("world closed");
+                    self.ui.in_world = false;
+                    self.ui.world_name.clear();
+                    self.drop_world();
+                    self.ui.close_all();
+                    self.ui.push(Screen::MainMenu);
+                }
+                ServerMessage::Notice { text } => self.ui.chat.system(text),
             }
         }
     }
@@ -250,7 +448,10 @@ impl Client {
             pressed(&self.keys, KeyCode::ShiftLeft) || pressed(&self.keys, KeyCode::ShiftRight);
 
         let submerged = self.is_submerged();
-        if self.settings.flying {
+        // Flight is a creative-mode privilege; the setting stays but has no
+        // effect in survival.
+        let flying = self.settings.flying && self.ui.game_mode.allows_flight();
+        if flying {
             if jump {
                 wish += Vec3::Y;
             }
@@ -342,6 +543,11 @@ impl Client {
     }
 
     fn stream_chunks(&mut self) {
+        // With no world open there is nothing to stream, and asking anyway would
+        // fill the server's queue with requests it is right to ignore.
+        if !self.ui.in_world {
+            return;
+        }
         if let Some(renderer) = &mut self.renderer {
             renderer.set_shadows(self.settings.shadows, self.settings.soft_shadows);
             let radius = self.settings.render_distance;
@@ -531,13 +737,37 @@ impl ApplicationHandler for Client {
             }
             WindowEvent::KeyboardInput { event, .. } => match event.state {
                 ElementState::Pressed => {
-                    // Esc is forwarded only from gameplay: while a screen is open
-                    // the modal consumes Esc itself, and handling it here too
-                    // would close two levels at once.
+                    // Esc is forwarded from gameplay and from open chat. While a
+                    // screen is open the modal consumes Esc itself, and handling
+                    // it here too would close two levels at once.
                     if event.logical_key == Key::Named(NamedKey::Escape) {
                         if self.ui.is_gameplay() {
                             self.ui.on_escape();
                         }
+                    } else if self.ui.chat.open {
+                        // The text field has the keyboard, so the history keys
+                        // have to be read before egui swallows them.
+                        match event.physical_key {
+                            PhysicalKey::Code(KeyCode::ArrowUp) => self.ui.chat.recall(true),
+                            PhysicalKey::Code(KeyCode::ArrowDown) => self.ui.chat.recall(false),
+                            _ => {}
+                        }
+                    } else if self.ui.world_has_input()
+                        && matches!(
+                            event.physical_key,
+                            PhysicalKey::Code(KeyCode::KeyT) | PhysicalKey::Code(KeyCode::Slash)
+                        )
+                    {
+                        // Slash opens chat with the slash already typed, which is
+                        // how a command is started everywhere else.
+                        let prefill =
+                            if event.physical_key == PhysicalKey::Code(KeyCode::Slash) {
+                                "/"
+                            } else {
+                                ""
+                            };
+                        self.ui.chat.open_with(prefill);
+                        self.keys.clear();
                     } else if !egui_consumed {
                         let hotbar_slot = match event.physical_key {
                             PhysicalKey::Code(KeyCode::Digit1) => Some(0),
@@ -561,9 +791,10 @@ impl ApplicationHandler for Client {
                                 PhysicalKey::Code(KeyCode::F3) => {
                                     self.ui.show_debug = !self.ui.show_debug;
                                 }
-                                // Movement keys reach the world only when no screen
-                                // is open, or the player walks around behind a menu.
-                                _ if self.ui.is_gameplay() => {
+                                // Movement keys reach the world only when nothing
+                                // else has the keyboard, or the player walks
+                                // around behind a menu or while typing.
+                                _ if self.ui.world_has_input() => {
                                     self.keys.insert(event.physical_key);
                                 }
                                 _ => {}
@@ -581,21 +812,8 @@ impl ApplicationHandler for Client {
                         return;
                     };
                     match button {
-                        MouseButton::Left => {
-                            let _ = self.to_server.send(ClientMessage::SetBlock {
-                                pos: hit.block,
-                                block: 0,
-                            });
-                        }
-                        MouseButton::Right => {
-                            let block = self.ui.inventory.selected_block();
-                            if block != 0 && !self.player.body.intersects_block(hit.adjacent) {
-                                let _ = self.to_server.send(ClientMessage::SetBlock {
-                                    pos: hit.adjacent,
-                                    block,
-                                });
-                            }
-                        }
+                        MouseButton::Left => self.break_block(hit.block),
+                        MouseButton::Right => self.place_block(hit.adjacent),
                         _ => {}
                     }
                 } else if !egui_consumed && self.ui.is_gameplay() {
@@ -645,7 +863,12 @@ impl ApplicationHandler for Client {
                 let dt = self.last_frame.elapsed().as_secs_f32().clamp(0.0, 0.1);
                 self.last_frame = Instant::now();
                 self.drain_server_messages();
-                self.update_player(dt);
+                // With no world open there is nothing to walk on; simulating the
+                // player anyway would have them falling through empty space for
+                // as long as the menu is up.
+                if self.ui.in_world {
+                    self.update_player(dt);
+                }
                 self.stream_chunks();
 
                 let snapshot = StatsSnapshot {
@@ -665,6 +888,7 @@ impl ApplicationHandler for Client {
                     pitch_degrees: self.camera.pitch.to_degrees(),
                     seed: self.world_seed,
                     world_height: self.world_height_blocks,
+                    day_fraction: self.day_fraction,
                 };
 
                 let Some(window) = self.window.clone() else {
@@ -761,6 +985,7 @@ impl ApplicationHandler for Client {
                     exposure: self.settings.exposure,
                     lantern: self.settings.lantern,
                     bloom: if self.settings.bloom { 0.55 } else { 0.0 },
+                    reflections: self.settings.reflections,
                     view_distance: (self.settings.render_distance
                         * lympha_world::SECTION_SIZE as i32)
                         as f32,
@@ -769,18 +994,53 @@ impl ApplicationHandler for Client {
                     tracing::error!(%error, "render failed");
                 }
 
-                // The mouse follows the screen stack: no screens means gameplay.
-                let wants_capture = self.ui.is_gameplay();
+                // The mouse follows the screen stack, and chat takes it back
+                // even though the world is still visible behind the input line.
+                let wants_capture = self.ui.world_has_input();
                 self.set_captured(wants_capture);
-                let mut quit = false;
-                for action in self.ui.take_actions() {
-                    match action {
-                        UiAction::Quit => quit = true,
+
+                // A line typed into chat is run here rather than while drawing:
+                // the command context borrows fields of the very state the
+                // drawing code holds mutably.
+                if let Some(line) = self.ui.pending_chat.take() {
+                    // The context borrows only locals, so the state it reports on
+                    // is still free to be written to while the command runs.
+                    let registry = Arc::clone(&self.registry);
+                    let world_name = self.ui.world_name.clone();
+                    let context = ui::commands::CommandContext {
+                        registry: &registry,
+                        game_mode: self.ui.game_mode,
+                        world_name: &world_name,
+                        seed: self.world_seed,
+                        position: snapshot.position,
+                        day_fraction: self.day_fraction,
+                        fps: self.fps,
+                        tps: self.tps,
+                        in_world: self.ui.in_world,
+                    };
+                    for action in self.ui.run_chat_line(&line, &context) {
+                        self.ui.request(action);
                     }
                 }
-                if quit {
-                    self.shutdown(event_loop);
-                    return;
+
+                for action in self.ui.take_actions() {
+                    if !self.apply_action(action) {
+                        self.shutdown(event_loop);
+                        return;
+                    }
+                }
+
+                // The world list is read from disk only when it may have moved.
+                if self.ui.worlds_dirty {
+                    self.ui.worlds_dirty = false;
+                    self.ui.worlds = self.worlds.list();
+                }
+                // The server keeps the player's position so the world resumes
+                // where it was left, but it only needs it now and then.
+                if self.ui.in_world
+                    && self.last_position_report.elapsed() >= Duration::from_secs(5)
+                {
+                    self.report_position();
                 }
 
                 self.frames += 1;

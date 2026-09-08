@@ -1,4 +1,6 @@
-use lympha_world::block::{tile_by_name, BlockDef, TileId, FACE_COUNT};
+use lympha_world::block::{
+    tile_by_name, BlockBox, BlockDef, BlockModel, RenderLayer, TileId, FACE_COUNT, TILE_NAMES,
+};
 use lympha_world::BlockPos;
 use mlua::{HookTriggers, Lua, LuaOptions, StdLib};
 use std::path::{Path, PathBuf};
@@ -8,6 +10,12 @@ use thiserror::Error;
 
 const INSTRUCTION_BUDGET: u32 = 10_000_000;
 const DEFAULT_MOD_MEMORY: u64 = 16 * 1024 * 1024;
+/// How many times a mod may throw before it is switched off.
+///
+/// One bad tick is usually a transient: a block that was not there yet, a nil
+/// from a neighbour mod. Disabling on the first one makes mods brittle, and
+/// never disabling lets a broken mod flood the log forever.
+const MAX_MOD_FAILURES: u32 = 8;
 
 #[derive(Debug, Error)]
 pub enum ScriptError {
@@ -27,6 +35,8 @@ pub enum ScriptError {
 pub struct LuaBlockDef {
     pub name: String,
     pub textures: [TileId; FACE_COUNT],
+    pub model: BlockModel,
+    pub render_layer: RenderLayer,
     pub solid: bool,
     pub opaque: bool,
     pub emissive: f32,
@@ -35,8 +45,146 @@ pub struct LuaBlockDef {
 impl LuaBlockDef {
     pub fn into_block_def(self) -> BlockDef {
         BlockDef::new(0, self.name, self.opaque, self.solid, self.textures)
+            .with_model(self.model)
+            .with_render_layer(self.render_layer)
             .with_emissive(self.emissive)
     }
+}
+
+/// A callback a mod asked to run on a schedule.
+struct Timer {
+    /// Ticks between runs.
+    interval: u64,
+    /// Whether it is dropped after firing once.
+    once: bool,
+    /// Tick it next fires on.
+    next: u64,
+    function: mlua::Function,
+}
+
+/// Face order matches `lympha_world::block::Face`: +X, -X, +Y, -Y, +Z, -Z.
+///
+/// A mod names faces the way a player thinks of them - top, bottom, side, or a
+/// compass direction - and everything left unsaid falls back to something more
+/// general, so `{ tile = "stone" }` is still all a plain block needs.
+fn resolve_tiles(def: &mlua::Table, block: &str) -> [TileId; FACE_COUNT] {
+    let fallback = tile_by_name("stone").expect("the stone tile always exists");
+    let named = |value: Option<String>| -> Option<TileId> {
+        let name = value?;
+        match tile_by_name(&name) {
+            Some(tile) => Some(tile),
+            None => {
+                tracing::warn!(tile = %name, block = %block, "unknown tile, ignored");
+                None
+            }
+        }
+    };
+    let outer = named(def.get::<String>("tile").ok());
+    let faces: Option<mlua::Table> = def.get("tiles").ok();
+    let face = |key: &str| -> Option<TileId> {
+        faces
+            .as_ref()
+            .and_then(|table| named(table.get::<String>(key).ok()))
+    };
+    let all = face("all").or(outer).unwrap_or(fallback);
+    let side = face("side").unwrap_or(all);
+    let top = face("top").unwrap_or(all);
+    let bottom = face("bottom").unwrap_or(top);
+    [
+        face("east").unwrap_or(side),
+        face("west").unwrap_or(side),
+        top,
+        bottom,
+        face("south").unwrap_or(side),
+        face("north").unwrap_or(side),
+    ]
+}
+
+fn corner(table: &mlua::Table, key: &str, default: [f32; 3]) -> [f32; 3] {
+    match table.get::<mlua::Table>(key) {
+        Ok(values) => [
+            values.get(1).unwrap_or(default[0]),
+            values.get(2).unwrap_or(default[1]),
+            values.get(3).unwrap_or(default[2]),
+        ],
+        Err(_) => default,
+    }
+}
+
+fn resolve_model(
+    def: &mlua::Table,
+    tiles: &[TileId; FACE_COUNT],
+    block: &str,
+) -> Result<BlockModel, mlua::Error> {
+    let kind: String = def.get("model").unwrap_or_else(|_| "cube".into());
+    match kind.as_str() {
+        "cube" => Ok(BlockModel::Cube),
+        "cross" => Ok(BlockModel::Cross(tiles[0])),
+        // A slab is common enough that spelling it out as boxes every time is
+        // just noise.
+        "slab" => Ok(BlockModel::Boxes(vec![(
+            BlockBox::new([0.0, 0.0, 0.0], [1.0, 0.5, 1.0]),
+            tiles.map(Some),
+        )])),
+        "boxes" => {
+            let list: mlua::Table = def.get("boxes").map_err(|_| {
+                mlua::Error::RuntimeError(format!(
+                    "block `{block}` uses model = \"boxes\" but has no boxes list"
+                ))
+            })?;
+            let mut boxes = Vec::new();
+            for entry in list.sequence_values::<mlua::Table>() {
+                let entry = entry?;
+                let from = corner(&entry, "from", [0.0, 0.0, 0.0]);
+                let to = corner(&entry, "to", [1.0, 1.0, 1.0]);
+                let faces = match entry.get::<String>("tile").ok() {
+                    Some(name) => match tile_by_name(&name) {
+                        Some(tile) => [Some(tile); FACE_COUNT],
+                        None => {
+                            tracing::warn!(tile = %name, block = %block, "unknown box tile");
+                            tiles.map(Some)
+                        }
+                    },
+                    None => tiles.map(Some),
+                };
+                boxes.push((BlockBox::new(from, to), faces));
+            }
+            if boxes.is_empty() {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "block `{block}` has an empty boxes list"
+                )));
+            }
+            Ok(BlockModel::Boxes(boxes))
+        }
+        other => Err(mlua::Error::RuntimeError(format!(
+            "block `{block}` has unknown model `{other}`; \
+             expected cube, cross, slab or boxes"
+        ))),
+    }
+}
+
+/// Merge callbacks into whatever is already registered for a block.
+///
+/// `register_block` and the standalone `on_break` / `on_place` write into the
+/// same table, and a mod may well use both, so neither may clobber the other.
+fn merge_events(
+    lua: &Lua,
+    table: &mlua::Table,
+    block: &str,
+    callbacks: &[(&str, mlua::Function)],
+) -> Result<(), mlua::Error> {
+    let existing: mlua::Table = match table.get(block) {
+        Ok(found) => found,
+        Err(_) => {
+            let fresh = lua.create_table()?;
+            table.set(block, fresh.clone())?;
+            fresh
+        }
+    };
+    for (name, function) in callbacks {
+        existing.set(*name, function.clone())?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,8 +198,42 @@ struct LoadedMod {
     path: PathBuf,
     modified: SystemTime,
     tick_functions: Vec<mlua::Function>,
+    timers: Vec<Timer>,
     block_events: std::collections::HashMap<String, BlockEvents>,
+    failures: u32,
     errored: bool,
+}
+
+impl LoadedMod {
+    /// Run one mod callback, keeping a mod that occasionally throws alive.
+    ///
+    /// Returns false once the mod has been switched off, so the caller can stop
+    /// feeding it the rest of this event.
+    fn guard(&mut self, what: &str, result: Result<(), mlua::Error>) -> bool {
+        let Err(error) = result else {
+            return true;
+        };
+        self.failures += 1;
+        if self.failures >= MAX_MOD_FAILURES {
+            self.errored = true;
+            tracing::error!(
+                r#mod = %self.name,
+                callback = what,
+                %error,
+                failures = self.failures,
+                "mod failed too often and has been disabled"
+            );
+            return false;
+        }
+        tracing::warn!(
+            r#mod = %self.name,
+            callback = what,
+            %error,
+            failures = self.failures,
+            "mod callback failed"
+        );
+        true
+    }
 }
 
 #[derive(Default)]
@@ -200,6 +382,15 @@ impl ScriptHost {
             r#mod: name.to_string(),
             source,
         })?;
+        let timers = self.lua.create_table().map_err(|source| ScriptError::Lua {
+            r#mod: name.to_string(),
+            source,
+        })?;
+        env.set("__lympha_timers", timers.clone())
+            .map_err(|source| ScriptError::Lua {
+                r#mod: name.to_string(),
+                source,
+            })?;
         env.set("__lympha_ticks", ticks.clone())
             .map_err(|source| ScriptError::Lua {
                 r#mod: name.to_string(),
@@ -211,7 +402,7 @@ impl ScriptHost {
                 source,
             })?;
 
-        self.inject_api(&env, name, &ticks, &block_events, shared_defs)?;
+        self.inject_api(&env, name, &ticks, &timers, &block_events, shared_defs)?;
 
         self.lua
             .load(&source)
@@ -228,9 +419,30 @@ impl ScriptHost {
             path: path.to_path_buf(),
             modified,
             tick_functions: Vec::new(),
+            timers: Vec::new(),
             block_events: std::collections::HashMap::new(),
+            failures: 0,
             errored: false,
         };
+
+        for entry in timers.clone().sequence_values::<mlua::Table>() {
+            let entry = entry.map_err(|source| ScriptError::Lua {
+                r#mod: name.to_string(),
+                source,
+            })?;
+            let interval: u64 = entry.get::<u64>("interval").unwrap_or(1).max(1);
+            let once: bool = entry.get("once").unwrap_or(false);
+            let function: mlua::Function = entry.get("fn").map_err(|source| ScriptError::Lua {
+                r#mod: name.to_string(),
+                source,
+            })?;
+            loaded.timers.push(Timer {
+                interval,
+                once,
+                next: interval,
+                function,
+            });
+        }
 
         for pair in ticks.clone().sequence_values::<mlua::Function>() {
             let function = pair.map_err(|source| ScriptError::Lua {
@@ -264,6 +476,7 @@ impl ScriptHost {
         env: &mlua::Table,
         mod_name: &str,
         ticks: &mlua::Table,
+        timers: &mlua::Table,
         block_events: &mlua::Table,
         shared_defs: &SharedBlockDefs,
     ) -> Result<(), ScriptError> {
@@ -285,37 +498,55 @@ impl ScriptHost {
                         if name.is_empty() {
                             return Err(mlua::Error::RuntimeError("block name is empty".into()));
                         }
-                        let tile_name: String =
-                            def.get("tile").unwrap_or_else(|_| "stone".into());
-                        let tile = tile_by_name(&tile_name).unwrap_or_else(|| {
-                            tracing::warn!(
-                                tile = %tile_name,
-                                block = %name,
-                                "unknown tile, falling back to stone"
-                            );
-                            tile_by_name("stone").expect("stone tile exists")
-                        });
+                        let textures = resolve_tiles(&def, &name);
+                        let model = resolve_model(&def, &textures, &name)?;
                         let solid: bool = def.get("solid").unwrap_or(true);
-                        let opaque: bool = def.get("opaque").unwrap_or(true);
-                        let emissive: f32 =
-                            def.get::<f32>("emissive").unwrap_or(0.0).clamp(0.0, 1.0);
+                        // A shaped block cannot be opaque: the mesher would hide
+                        // the faces of its neighbours behind a hole.
+                        let default_opaque = matches!(model, BlockModel::Cube);
+                        let opaque: bool = def.get("opaque").unwrap_or(default_opaque);
+                        let layer: String =
+                            def.get("render_layer").unwrap_or_else(|_| "opaque".into());
+                        let render_layer = match layer.as_str() {
+                            "opaque" => RenderLayer::Opaque,
+                            "transparent" => RenderLayer::Transparent,
+                            other => {
+                                return Err(mlua::Error::RuntimeError(format!(
+                                    "block `{name}` has unknown render_layer `{other}`"
+                                )))
+                            }
+                        };
+                        // `light` reads better than `emissive` in a mod file;
+                        // both are accepted so old mods keep working.
+                        let emissive: f32 = def
+                            .get::<f32>("light")
+                            .or_else(|_| def.get::<f32>("emissive"))
+                            .unwrap_or(0.0)
+                            .clamp(0.0, 1.0);
+                        // A blended block must not also be opaque, or the
+                        // mesher would cull away the faces meant to show through
+                        // it.
+                        let opaque =
+                            opaque && matches!(render_layer, RenderLayer::Opaque);
                         shared_defs
                             .lock()
                             .expect("block defs")
                             .push(LuaBlockDef {
                                 name: name.clone(),
-                                textures: [tile; FACE_COUNT],
+                                textures,
+                                model,
+                                render_layer,
                                 solid,
                                 opaque,
                                 emissive,
                             });
-                        let callbacks = lua.create_table()?;
+                        let mut callbacks = Vec::new();
                         for callback in ["on_break", "on_place"] {
                             if let Ok(function) = def.get::<mlua::Function>(callback) {
-                                callbacks.set(callback, function)?;
+                                callbacks.push((callback, function));
                             }
                         }
-                        block_events.set(name, callbacks)?;
+                        merge_events(lua, &block_events, &name, &callbacks)?;
                         Ok(())
                     },
                 )
@@ -378,6 +609,103 @@ impl ScriptHost {
             api.set("log", log).map_err(err)?;
         }
 
+
+        {
+            // Attaching a handler to a block a mod did not create is the common
+            // case - reacting to vanilla stone or grass - so it must not require
+            // pretending to register that block.
+            let lua_for_events = lua.clone();
+            let events = block_events.clone();
+            let on_break = lua
+                .create_function(move |_, (block, function): (String, mlua::Function)| {
+                    merge_events(&lua_for_events, &events, &block, &[("on_break", function)])
+                })
+                .map_err(err)?;
+            api.set("on_break", on_break).map_err(err)?;
+        }
+
+        {
+            let lua_for_events = lua.clone();
+            let events = block_events.clone();
+            let on_place = lua
+                .create_function(move |_, (block, function): (String, mlua::Function)| {
+                    merge_events(&lua_for_events, &events, &block, &[("on_place", function)])
+                })
+                .map_err(err)?;
+            api.set("on_place", on_place).map_err(err)?;
+        }
+
+        {
+            // `every` and `after` replace counting ticks by hand, which every
+            // mod otherwise reinvents as `if tick % n == 0`.
+            let timers = timers.clone();
+            let every = lua
+                .create_function(move |lua, (interval, function): (u64, mlua::Function)| {
+                    let entry = lua.create_table()?;
+                    entry.set("interval", interval.max(1))?;
+                    entry.set("once", false)?;
+                    entry.set("fn", function)?;
+                    timers.push(entry)
+                })
+                .map_err(err)?;
+            api.set("every", every).map_err(err)?;
+        }
+
+        {
+            let timers = timers.clone();
+            let after = lua
+                .create_function(move |lua, (delay, function): (u64, mlua::Function)| {
+                    let entry = lua.create_table()?;
+                    entry.set("interval", delay.max(1))?;
+                    entry.set("once", true)?;
+                    entry.set("fn", function)?;
+                    timers.push(entry)
+                })
+                .map_err(err)?;
+            api.set("after", after).map_err(err)?;
+        }
+
+        {
+            // Without this a mod author has to read the engine source to find
+            // out what may go in a `tile` field.
+            let tiles = lua
+                .create_function(|lua, ()| {
+                    let list = lua.create_table()?;
+                    for (name, _) in TILE_NAMES {
+                        list.push(name)?;
+                    }
+                    Ok(list)
+                })
+                .map_err(err)?;
+            api.set("tiles", tiles).map_err(err)?;
+        }
+
+        {
+            let vec = lua
+                .create_function(|lua, (x, y, z): (i32, i32, i32)| {
+                    let table = lua.create_table()?;
+                    table.set("x", x)?;
+                    table.set("y", y)?;
+                    table.set("z", z)?;
+                    Ok(table)
+                })
+                .map_err(err)?;
+            api.set("vec", vec).map_err(err)?;
+        }
+
+        {
+            let warn = lua
+                .create_function(|_, message: String| {
+                    tracing::warn!(target: "lympha::script", "{message}");
+                    Ok(())
+                })
+                .map_err(err)?;
+            api.set("warn", warn).map_err(err)?;
+        }
+
+        api.set("mod_name", mod_name).map_err(err)?;
+        api.set("version", env!("CARGO_PKG_VERSION")).map_err(err)?;
+
         env.set("lympha", api).map_err(err)?;
         Ok(())
     }
@@ -396,10 +724,31 @@ impl ScriptHost {
             if r#mod.errored {
                 continue;
             }
-            for function in &r#mod.tick_functions {
-                if let Err(error) = function.call::<()>(tick) {
-                    tracing::error!(mod = %r#mod.name, %error, "on_tick failed; mod disabled");
-                    r#mod.errored = true;
+            let functions = r#mod.tick_functions.clone();
+            for function in functions {
+                if !r#mod.guard("on_tick", function.call::<()>(tick)) {
+                    break;
+                }
+            }
+            if r#mod.errored {
+                continue;
+            }
+            // Timers are collected first and fired after, so a callback that
+            // registers nothing new cannot be surprised by the list moving.
+            let mut due: Vec<mlua::Function> = Vec::new();
+            r#mod.timers.retain_mut(|timer| {
+                if tick < timer.next {
+                    return true;
+                }
+                due.push(timer.function.clone());
+                if timer.once {
+                    return false;
+                }
+                timer.next = tick + timer.interval;
+                true
+            });
+            for function in due {
+                if !r#mod.guard("timer", function.call::<()>(tick)) {
                     break;
                 }
             }
@@ -418,30 +767,21 @@ impl ScriptHost {
             if r#mod.errored {
                 continue;
             }
-            if let Some(events) = r#mod.block_events.get(old_name) {
-                if let Some(on_break) = &events.on_break {
-                    if let Err(error) = on_break.call::<()>(pos_table.clone()) {
-                        tracing::error!(
-                            mod = %r#mod.name,
-                            %error,
-                            "on_break failed; mod disabled"
-                        );
-                        r#mod.errored = true;
-                        continue;
-                    }
+            let broke = r#mod
+                .block_events
+                .get(old_name)
+                .and_then(|events| events.on_break.clone());
+            if let Some(on_break) = broke {
+                if !r#mod.guard("on_break", on_break.call::<()>(pos_table.clone())) {
+                    continue;
                 }
             }
-            if let Some(events) = r#mod.block_events.get(new_name) {
-                if let Some(on_place) = &events.on_place {
-                    if let Err(error) = on_place.call::<()>(pos_table.clone()) {
-                        tracing::error!(
-                            mod = %r#mod.name,
-                            %error,
-                            "on_place failed; mod disabled"
-                        );
-                        r#mod.errored = true;
-                    }
-                }
+            let placed = r#mod
+                .block_events
+                .get(new_name)
+                .and_then(|events| events.on_place.clone());
+            if let Some(on_place) = placed {
+                r#mod.guard("on_place", on_place.call::<()>(pos_table.clone()));
             }
         }
     }
@@ -642,6 +982,213 @@ mod tests {
 
         assert!(host.reload_if_changed(), "changed mod must trigger reload");
         assert_eq!(host.block_definitions().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_block_can_name_each_of_its_faces() {
+        let dir = temp_mod_dir("faces");
+        write_mod(
+            &dir,
+            r#"
+            lympha.register_block {
+                name = "mossy_pillar",
+                tiles = { top = "log_top", bottom = "log_top", side = "mossy_cobblestone" },
+            }
+        "#,
+        );
+        let host = ScriptHost::new(&dir, 8 * 1024 * 1024).unwrap();
+        let def = &host.block_definitions()[0];
+        let top = tile_by_name("log_top").unwrap();
+        let side = tile_by_name("mossy_cobblestone").unwrap();
+        // Face order is +X, -X, +Y, -Y, +Z, -Z.
+        assert_eq!(def.textures, [side, side, top, top, side, side]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shaped_blocks_are_never_left_opaque() {
+        // An opaque block hides its neighbours' faces. A block with a hole in it
+        // that claimed to be opaque would show the world through that hole.
+        let dir = temp_mod_dir("shape");
+        write_mod(
+            &dir,
+            r#"
+            lympha.register_block { name = "step", tile = "planks", model = "slab" }
+            lympha.register_block { name = "weed", tile = "tall_grass", model = "cross" }
+            lympha.register_block {
+                name = "post",
+                tile = "planks",
+                model = "boxes",
+                boxes = { { from = { 0.4, 0.0, 0.4 }, to = { 0.6, 1.0, 0.6 } } },
+            }
+        "#,
+        );
+        let host = ScriptHost::new(&dir, 8 * 1024 * 1024).unwrap();
+        let defs = host.block_definitions();
+        assert_eq!(defs.len(), 3);
+        for def in defs {
+            assert!(!def.opaque, "`{}` should not be opaque", def.name);
+        }
+        assert!(matches!(defs[0].model, BlockModel::Boxes(ref b) if b.len() == 1));
+        assert!(matches!(defs[1].model, BlockModel::Cross(_)));
+        match &defs[2].model {
+            BlockModel::Boxes(boxes) => {
+                assert_eq!(boxes.len(), 1);
+                assert_eq!(boxes[0].0.from, [0.4, 0.0, 0.4]);
+                assert_eq!(boxes[0].0.to, [0.6, 1.0, 0.6]);
+            }
+            other => panic!("expected boxes, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unknown_model_is_reported_rather_than_guessed() {
+        let dir = temp_mod_dir("badmodel");
+        write_mod(
+            &dir,
+            r#"lympha.register_block { name = "odd", model = "pyramid" }"#,
+        );
+        let host = ScriptHost::new(&dir, 8 * 1024 * 1024).unwrap();
+        assert!(
+            host.block_definitions().is_empty(),
+            "a mod that fails to load must not register half of itself"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timers_fire_on_their_own_schedule() {
+        let dir = temp_mod_dir("timers");
+        write_mod(
+            &dir,
+            r#"
+            lympha.every(5, function()
+                lympha.set_block(lympha.vec(1, 0, 0), "stone")
+            end)
+            lympha.after(12, function()
+                lympha.set_block(lympha.vec(2, 0, 0), "sand")
+            end)
+        "#,
+        );
+        let mut host = ScriptHost::new(&dir, 8 * 1024 * 1024).unwrap();
+        let mut fired = Vec::new();
+        for tick in 1..=20 {
+            host.on_tick(tick);
+            for command in host.take_commands() {
+                fired.push((tick, command.block_name));
+            }
+        }
+        let repeating: Vec<u64> = fired
+            .iter()
+            .filter(|(_, name)| name == "stone")
+            .map(|(tick, _)| *tick)
+            .collect();
+        assert_eq!(repeating, vec![5, 10, 15, 20], "every(5) fires every 5 ticks");
+        let once: Vec<u64> = fired
+            .iter()
+            .filter(|(_, name)| name == "sand")
+            .map(|(tick, _)| *tick)
+            .collect();
+        assert_eq!(once, vec![12], "after(12) fires exactly once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handlers_attach_to_blocks_the_mod_did_not_create() {
+        // Reacting to a builtin block used to mean re-registering it, which
+        // silently created a duplicate definition.
+        let dir = temp_mod_dir("attach");
+        write_mod(
+            &dir,
+            r#"
+            lympha.on_break("grass", function(pos)
+                lympha.set_block(lympha.vec(pos.x, pos.y, pos.z), "dirt")
+            end)
+        "#,
+        );
+        let mut host = ScriptHost::new(&dir, 8 * 1024 * 1024).unwrap();
+        assert!(
+            host.block_definitions().is_empty(),
+            "attaching a handler must not define a block"
+        );
+        host.on_block_changed(BlockPos::new(4, 5, 6), "grass", "air");
+        assert_eq!(
+            host.take_commands(),
+            vec![ScriptCommand {
+                pos: BlockPos::new(4, 5, 6),
+                block_name: "dirt".into()
+            }]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn register_block_and_on_break_do_not_overwrite_each_other() {
+        let dir = temp_mod_dir("merge");
+        write_mod(
+            &dir,
+            r#"
+            lympha.register_block {
+                name = "trap",
+                tile = "stone",
+                on_place = function(pos) lympha.set_block(lympha.vec(0, 1, 0), "snow") end,
+            }
+            lympha.on_break("trap", function(pos) lympha.set_block(lympha.vec(0, 2, 0), "sand") end)
+        "#,
+        );
+        let mut host = ScriptHost::new(&dir, 8 * 1024 * 1024).unwrap();
+        host.on_block_changed(BlockPos::new(0, 0, 0), "air", "trap");
+        assert_eq!(host.take_commands().len(), 1, "on_place survived");
+        host.on_block_changed(BlockPos::new(0, 0, 0), "trap", "air");
+        assert_eq!(host.take_commands().len(), 1, "on_break survived");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mod_survives_the_odd_error_but_not_a_broken_one() {
+        let dir = temp_mod_dir("failures");
+        write_mod(
+            &dir,
+            r#"
+            lympha.on_tick(function(tick)
+                error("always broken")
+            end)
+        "#,
+        );
+        let mut host = ScriptHost::new(&dir, 8 * 1024 * 1024).unwrap();
+        for tick in 1..(MAX_MOD_FAILURES as u64) {
+            host.on_tick(tick);
+        }
+        assert!(!host.mods[0].errored, "one bad tick must not disable a mod");
+        for tick in 0..MAX_MOD_FAILURES as u64 {
+            host.on_tick(100 + tick);
+        }
+        assert!(
+            host.mods[0].errored,
+            "a mod that always throws is eventually switched off"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_tile_list_is_offered_to_mods() {
+        let dir = temp_mod_dir("tiles");
+        write_mod(
+            &dir,
+            r#"
+            for _, name in ipairs(lympha.tiles()) do
+                lympha.register_block { name = "probe_" .. name, tile = name }
+            end
+        "#,
+        );
+        let host = ScriptHost::new(&dir, 8 * 1024 * 1024).unwrap();
+        assert_eq!(
+            host.block_definitions().len(),
+            TILE_NAMES.len(),
+            "every listed tile is usable"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1362,6 +1362,7 @@ dependencies = [
 name = "lympha-protocol"
 version = "0.1.0"
 dependencies = [
+ "lympha-core",
  "lympha-world",
 ]
 

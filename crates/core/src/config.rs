@@ -80,7 +80,7 @@ impl Default for WorldConfig {
         Self {
             seed: 20260830,
             height: 256,
-            save_dir: "saves/default".to_string(),
+            save_dir: "saves".to_string(),
         }
     }
 }

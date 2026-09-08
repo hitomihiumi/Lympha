@@ -3,7 +3,7 @@ use lympha_world::block::{
 };
 use lympha_world::{BlockPos, SECTION_SIZE};
 
-pub const ATLAS_TILES: u32 = 4;
+pub const ATLAS_TILES: u32 = 8;
 pub const PADDED_SIZE: usize = 18 * 18 * 18;
 pub const PADDED_AREA: usize = 18 * 18;
 

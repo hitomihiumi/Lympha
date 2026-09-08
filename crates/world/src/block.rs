@@ -60,24 +60,93 @@ pub const TILE_LOG_TOP: TileId = 11;
 pub const TILE_LEAVES: TileId = 12;
 pub const TILE_GLOWSTONE: TileId = 13;
 
+pub const TILE_GRAVEL: TileId = 14;
+pub const TILE_CLAY: TileId = 15;
+pub const TILE_SANDSTONE_TOP: TileId = 16;
+pub const TILE_SANDSTONE_SIDE: TileId = 17;
+pub const TILE_COBBLESTONE: TileId = 18;
+pub const TILE_MOSSY_COBBLESTONE: TileId = 19;
+pub const TILE_STONE_BRICKS: TileId = 20;
+pub const TILE_BRICKS: TileId = 21;
+pub const TILE_GRANITE: TileId = 22;
+pub const TILE_BASALT: TileId = 23;
+pub const TILE_OBSIDIAN: TileId = 24;
+pub const TILE_COAL_ORE: TileId = 25;
+pub const TILE_IRON_ORE: TileId = 26;
+pub const TILE_GOLD_ORE: TileId = 27;
+pub const TILE_GLASS: TileId = 28;
+pub const TILE_ICE: TileId = 29;
+pub const TILE_BIRCH_LOG: TileId = 30;
+pub const TILE_BIRCH_LOG_TOP: TileId = 31;
+pub const TILE_BIRCH_LEAVES: TileId = 32;
+pub const TILE_SPRUCE_LOG: TileId = 33;
+pub const TILE_SPRUCE_LOG_TOP: TileId = 34;
+pub const TILE_SPRUCE_LEAVES: TileId = 35;
+pub const TILE_CACTUS_SIDE: TileId = 36;
+pub const TILE_CACTUS_TOP: TileId = 37;
+pub const TILE_DEAD_BUSH: TileId = 38;
+pub const TILE_FLOWER_RED: TileId = 39;
+pub const TILE_FLOWER_YELLOW: TileId = 40;
+pub const TILE_MUSHROOM_RED: TileId = 41;
+pub const TILE_MUSHROOM_BROWN: TileId = 42;
+pub const TILE_TORCH: TileId = 43;
+
+/// Every tile the engine ships, by the name a mod refers to it with.
+///
+/// One table instead of a match arm per tile, so `tile_by_name` and the list a
+/// mod can print can never drift apart.
+pub const TILE_NAMES: [(&str, TileId); 44] = [
+    ("grass_top", TILE_GRASS_TOP),
+    ("grass_side", TILE_GRASS_SIDE),
+    ("dirt", TILE_DIRT),
+    ("stone", TILE_STONE),
+    ("sand", TILE_SAND),
+    ("snow", TILE_SNOW),
+    ("bedrock", TILE_BEDROCK),
+    ("planks", TILE_PLANKS),
+    ("water", TILE_WATER),
+    ("tall_grass", TILE_TALL_GRASS),
+    ("log", TILE_LOG),
+    ("log_top", TILE_LOG_TOP),
+    ("leaves", TILE_LEAVES),
+    ("glowstone", TILE_GLOWSTONE),
+    ("gravel", TILE_GRAVEL),
+    ("clay", TILE_CLAY),
+    ("sandstone_top", TILE_SANDSTONE_TOP),
+    ("sandstone_side", TILE_SANDSTONE_SIDE),
+    ("cobblestone", TILE_COBBLESTONE),
+    ("mossy_cobblestone", TILE_MOSSY_COBBLESTONE),
+    ("stone_bricks", TILE_STONE_BRICKS),
+    ("bricks", TILE_BRICKS),
+    ("granite", TILE_GRANITE),
+    ("basalt", TILE_BASALT),
+    ("obsidian", TILE_OBSIDIAN),
+    ("coal_ore", TILE_COAL_ORE),
+    ("iron_ore", TILE_IRON_ORE),
+    ("gold_ore", TILE_GOLD_ORE),
+    ("glass", TILE_GLASS),
+    ("ice", TILE_ICE),
+    ("birch_log", TILE_BIRCH_LOG),
+    ("birch_log_top", TILE_BIRCH_LOG_TOP),
+    ("birch_leaves", TILE_BIRCH_LEAVES),
+    ("spruce_log", TILE_SPRUCE_LOG),
+    ("spruce_log_top", TILE_SPRUCE_LOG_TOP),
+    ("spruce_leaves", TILE_SPRUCE_LEAVES),
+    ("cactus_side", TILE_CACTUS_SIDE),
+    ("cactus_top", TILE_CACTUS_TOP),
+    ("dead_bush", TILE_DEAD_BUSH),
+    ("flower_red", TILE_FLOWER_RED),
+    ("flower_yellow", TILE_FLOWER_YELLOW),
+    ("mushroom_red", TILE_MUSHROOM_RED),
+    ("mushroom_brown", TILE_MUSHROOM_BROWN),
+    ("torch", TILE_TORCH),
+];
+
 pub fn tile_by_name(name: &str) -> Option<TileId> {
-    match name {
-        "grass_top" => Some(TILE_GRASS_TOP),
-        "grass_side" => Some(TILE_GRASS_SIDE),
-        "dirt" => Some(TILE_DIRT),
-        "stone" => Some(TILE_STONE),
-        "sand" => Some(TILE_SAND),
-        "snow" => Some(TILE_SNOW),
-        "bedrock" => Some(TILE_BEDROCK),
-        "planks" => Some(TILE_PLANKS),
-        "water" => Some(TILE_WATER),
-        "tall_grass" => Some(TILE_TALL_GRASS),
-        "log" => Some(TILE_LOG),
-        "log_top" => Some(TILE_LOG_TOP),
-        "leaves" => Some(TILE_LEAVES),
-        "glowstone" => Some(TILE_GLOWSTONE),
-        _ => None,
-    }
+    TILE_NAMES
+        .iter()
+        .find(|(tile_name, _)| *tile_name == name)
+        .map(|(_, tile)| *tile)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -288,6 +357,114 @@ impl BlockRegistry {
             BlockDef::new(12, "leaves", false, true, [TILE_LEAVES; FACE_COUNT]),
             BlockDef::new(13, "glowstone", true, true, [TILE_GLOWSTONE; FACE_COUNT])
                 .with_emissive(1.0),
+            // --- stone family -------------------------------------------
+            BlockDef::uniform(14, "cobblestone", TILE_COBBLESTONE),
+            BlockDef::uniform(15, "mossy_cobblestone", TILE_MOSSY_COBBLESTONE),
+            BlockDef::uniform(16, "stone_bricks", TILE_STONE_BRICKS),
+            BlockDef::uniform(17, "bricks", TILE_BRICKS),
+            BlockDef::uniform(18, "granite", TILE_GRANITE),
+            BlockDef::uniform(19, "basalt", TILE_BASALT),
+            BlockDef::uniform(20, "obsidian", TILE_OBSIDIAN),
+            // --- ores ----------------------------------------------------
+            BlockDef::uniform(21, "coal_ore", TILE_COAL_ORE),
+            BlockDef::uniform(22, "iron_ore", TILE_IRON_ORE),
+            BlockDef::uniform(23, "gold_ore", TILE_GOLD_ORE),
+            // --- loose ground --------------------------------------------
+            BlockDef::uniform(24, "gravel", TILE_GRAVEL),
+            BlockDef::uniform(25, "clay", TILE_CLAY),
+            BlockDef::top_sides_bottom(
+                26,
+                "sandstone",
+                TILE_SANDSTONE_TOP,
+                TILE_SANDSTONE_SIDE,
+                TILE_SANDSTONE_TOP,
+            ),
+            BlockDef::uniform(27, "ice", TILE_ICE),
+            // --- built -----------------------------------------------------
+            BlockDef::uniform(28, "planks", TILE_PLANKS),
+            // Glass is a cut-out, not a blended layer: the transparent pass is
+            // the water pass, waves and all, which is not what a window wants.
+            BlockDef::new(29, "glass", false, true, [TILE_GLASS; FACE_COUNT]),
+            BlockDef::new(30, "slab_wood", false, true, [TILE_PLANKS; FACE_COUNT]).with_model(
+                BlockModel::Boxes(vec![BlockModel::box_with_all_tiles(
+                    BlockBox::new([0.0, 0.0, 0.0], [1.0, 0.5, 1.0]),
+                    TILE_PLANKS,
+                )]),
+            ),
+            BlockDef::new(31, "stairs_stone", false, true, [TILE_STONE; FACE_COUNT]).with_model(
+                BlockModel::Boxes(vec![
+                    BlockModel::box_with_all_tiles(
+                        BlockBox::new([0.0, 0.0, 0.0], [1.0, 0.5, 1.0]),
+                        TILE_STONE,
+                    ),
+                    BlockModel::box_with_all_tiles(
+                        BlockBox::new([0.0, 0.5, 0.5], [1.0, 1.0, 1.0]),
+                        TILE_STONE,
+                    ),
+                ]),
+            ),
+            BlockDef::new(32, "stairs_wood", false, true, [TILE_PLANKS; FACE_COUNT]).with_model(
+                BlockModel::Boxes(vec![
+                    BlockModel::box_with_all_tiles(
+                        BlockBox::new([0.0, 0.0, 0.0], [1.0, 0.5, 1.0]),
+                        TILE_PLANKS,
+                    ),
+                    BlockModel::box_with_all_tiles(
+                        BlockBox::new([0.0, 0.5, 0.5], [1.0, 1.0, 1.0]),
+                        TILE_PLANKS,
+                    ),
+                ]),
+            ),
+            // A post with a flame on top. Not solid, so you can walk through it.
+            BlockDef::new(33, "torch", false, false, [TILE_TORCH; FACE_COUNT])
+                .with_model(BlockModel::Boxes(vec![BlockModel::box_with_all_tiles(
+                    BlockBox::new([0.44, 0.0, 0.44], [0.56, 0.62, 0.56]),
+                    TILE_TORCH,
+                )]))
+                .with_emissive(0.85),
+            // --- other trees ------------------------------------------------
+            BlockDef::top_sides_bottom(
+                34,
+                "birch_log",
+                TILE_BIRCH_LOG_TOP,
+                TILE_BIRCH_LOG,
+                TILE_BIRCH_LOG_TOP,
+            ),
+            BlockDef::new(35, "birch_leaves", false, true, [TILE_BIRCH_LEAVES; FACE_COUNT]),
+            BlockDef::top_sides_bottom(
+                36,
+                "spruce_log",
+                TILE_SPRUCE_LOG_TOP,
+                TILE_SPRUCE_LOG,
+                TILE_SPRUCE_LOG_TOP,
+            ),
+            BlockDef::new(37, "spruce_leaves", false, true, [TILE_SPRUCE_LEAVES; FACE_COUNT]),
+            // --- plants ------------------------------------------------------
+            // Inset by a pixel on each side, the way a cactus is never quite as
+            // wide as its cell.
+            BlockDef::new(38, "cactus", false, true, [TILE_CACTUS_SIDE; FACE_COUNT]).with_model(
+                BlockModel::Boxes(vec![(
+                    BlockBox::new([0.0625, 0.0, 0.0625], [0.9375, 1.0, 0.9375]),
+                    [
+                        Some(TILE_CACTUS_SIDE),
+                        Some(TILE_CACTUS_SIDE),
+                        Some(TILE_CACTUS_TOP),
+                        Some(TILE_CACTUS_TOP),
+                        Some(TILE_CACTUS_SIDE),
+                        Some(TILE_CACTUS_SIDE),
+                    ],
+                )]),
+            ),
+            BlockDef::new(39, "dead_bush", false, false, [TILE_DEAD_BUSH; FACE_COUNT])
+                .with_model(BlockModel::Cross(TILE_DEAD_BUSH)),
+            BlockDef::new(40, "flower_red", false, false, [TILE_FLOWER_RED; FACE_COUNT])
+                .with_model(BlockModel::Cross(TILE_FLOWER_RED)),
+            BlockDef::new(41, "flower_yellow", false, false, [TILE_FLOWER_YELLOW; FACE_COUNT])
+                .with_model(BlockModel::Cross(TILE_FLOWER_YELLOW)),
+            BlockDef::new(42, "mushroom_red", false, false, [TILE_MUSHROOM_RED; FACE_COUNT])
+                .with_model(BlockModel::Cross(TILE_MUSHROOM_RED)),
+            BlockDef::new(43, "mushroom_brown", false, false, [TILE_MUSHROOM_BROWN; FACE_COUNT])
+                .with_model(BlockModel::Cross(TILE_MUSHROOM_BROWN)),
         ];
         let mut by_name = std::collections::HashMap::new();
         for def in &defs {
@@ -391,6 +568,7 @@ mod tests {
     #[test]
     fn register_extends_registry_and_rejects_duplicates() {
         let mut registry = BlockRegistry::builtin();
+        let builtin_count = registry.len();
         let id = registry
             .register(BlockDef::new(
                 0,
@@ -400,11 +578,47 @@ mod tests {
                 [TILE_STONE; FACE_COUNT],
             ))
             .expect("new block");
-        assert_eq!(id, BlockId(14));
+        assert_eq!(
+            id,
+            BlockId(builtin_count as u16),
+            "a mod block takes the next free id"
+        );
         assert_eq!(registry.by_name("glow_brick"), Some(id));
         assert_eq!(registry.name_of(id), "glow_brick");
         let dup = registry.register(BlockDef::new(0, "glow_brick", true, true, [0; FACE_COUNT]));
         assert!(matches!(dup, Err(RegistryError::DuplicateName(_))));
+    }
+
+    #[test]
+    fn builtin_ids_match_their_position() {
+        // Block ids are what save files store, so the id a definition declares
+        // has to be the slot it actually lands in. Getting one wrong would
+        // silently swap two materials in every loaded world.
+        let registry = BlockRegistry::builtin();
+        for (index, def) in registry.defs.iter().enumerate() {
+            assert_eq!(
+                def.id,
+                BlockId(index as u16),
+                "block `{}` declares id {} but sits at {index}",
+                def.name,
+                def.id.0
+            );
+        }
+    }
+
+    #[test]
+    fn every_builtin_tile_has_a_name() {
+        // A tile a mod cannot name is a tile a mod cannot use.
+        let registry = BlockRegistry::builtin();
+        for def in registry.defs.iter() {
+            for tile in def.textures {
+                assert!(
+                    TILE_NAMES.iter().any(|(_, id)| *id == tile),
+                    "block `{}` uses tile {tile}, which has no name",
+                    def.name
+                );
+            }
+        }
     }
 
     #[test]

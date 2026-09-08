@@ -240,6 +240,13 @@ pub struct RenderWorld {
     rt_origin: [i32; 3],
     rt_size: [u32; 3],
     rt_pending: BTreeSet<ChunkPos>,
+    /// Columns whose opacity is already sitting in the GPU window.
+    ///
+    /// The window scrolls instead of being rebuilt, so what was uploaded stays
+    /// valid as the camera moves and only the strip that just came into view has
+    /// to be sent. Without this the whole window was re-uploaded every time the
+    /// camera crossed a chunk line, and the shadows blinked out while it refilled.
+    rt_loaded: HashSet<ChunkPos>,
     results_tx: Sender<(SectionPos, lympha_mesh::SectionMesh)>,
     results_rx: Receiver<(SectionPos, lympha_mesh::SectionMesh)>,
 }
@@ -260,6 +267,7 @@ impl RenderWorld {
             rt_origin: [0, 0, 0],
             rt_size: [1, 1, 1],
             rt_pending: BTreeSet::new(),
+            rt_loaded: HashSet::new(),
             results_tx,
             results_rx,
         }
@@ -503,19 +511,26 @@ impl RenderWorld {
             0,
             (camera.position.z as i32 - size[2] as i32 / 2) & !15,
         ];
+        // Only a size change throws the window away; a move is free.
         if renderer.ensure_world_window(origin, size) {
+            self.rt_loaded.clear();
+            self.rt_pending.clear();
+        }
+        if self.rt_origin != origin || self.rt_size != size {
             self.rt_origin = origin;
             self.rt_size = size;
-            self.rt_pending.clear();
             let min = ChunkPos::new(
                 origin[0].div_euclid(SECTION_SIZE as i32),
                 origin[2].div_euclid(SECTION_SIZE as i32),
             );
-            let span = span_chunks;
-            for dz in 0..span {
-                for dx in 0..span {
+            // A column that left the window keeps its texels until the column
+            // that scrolled in over them is uploaded, so forget it here.
+            self.rt_loaded.retain(|pos| Self::window_holds(*pos, origin, size));
+            self.rt_pending.retain(|pos| Self::window_holds(*pos, origin, size));
+            for dz in 0..span_chunks {
+                for dx in 0..span_chunks {
                     let pos = ChunkPos::new(min.x + dx, min.z + dz);
-                    if self.world.contains_column(pos) {
+                    if !self.rt_loaded.contains(&pos) && self.world.contains_column(pos) {
                         self.rt_pending.insert(pos);
                     }
                 }
@@ -526,14 +541,10 @@ impl RenderWorld {
             let Some(pos) = self.rt_pending.pop_first() else {
                 break;
             };
-            let origin = pos.block_origin();
-            let inside = origin.x >= self.rt_origin[0]
-                && origin.z >= self.rt_origin[2]
-                && (origin.x + SECTION_SIZE as i32) <= self.rt_origin[0] + self.rt_size[0] as i32
-                && (origin.z + SECTION_SIZE as i32) <= self.rt_origin[2] + self.rt_size[2] as i32;
-            if !inside {
+            if !Self::window_holds(pos, self.rt_origin, self.rt_size) {
                 continue;
             }
+            let origin = pos.block_origin();
             let Some(packed) = self.rt_pack_column(pos) else {
                 continue;
             };
@@ -542,12 +553,24 @@ impl RenderWorld {
                 [SECTION_SIZE as u32, self.rt_size[1], SECTION_SIZE as u32],
                 &packed,
             );
+            self.rt_loaded.insert(pos);
             uploaded += 1;
         }
     }
 
+    /// Whether a chunk column sits fully inside the GPU opacity window.
+    fn window_holds(pos: ChunkPos, origin: [i32; 3], size: [u32; 3]) -> bool {
+        let block = pos.block_origin();
+        let side = SECTION_SIZE as i32;
+        block.x >= origin[0]
+            && block.z >= origin[2]
+            && block.x + side <= origin[0] + size[0] as i32
+            && block.z + side <= origin[2] + size[2] as i32
+    }
+
     /// Push a freshly loaded column into the GPU opacity upload queue.
     pub fn rt_on_column_loaded(&mut self, pos: ChunkPos) {
+        self.rt_loaded.remove(&pos);
         self.rt_pending.insert(pos);
     }
 

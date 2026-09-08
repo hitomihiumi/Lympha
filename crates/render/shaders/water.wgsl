@@ -8,10 +8,17 @@
 
 // Screen-space reflection budget. Beyond this the sky is used instead, which is
 // both cheaper and less wrong: distant water reflects mostly sky anyway.
-const SSR_STEPS: i32 = 18;
-const SSR_REFINE: i32 = 4;
-const SSR_MAX_DISTANCE: f32 = 42.0;
-const SSR_RANGE: f32 = 70.0;
+const SSR_STEPS: i32 = 14;
+const SSR_REFINE: i32 = 3;
+const SSR_MAX_DISTANCE: f32 = 38.0;
+const SSR_RANGE: f32 = 60.0;
+// A reflection climbing this steeply leaves the scene before it can hit
+// anything, so marching it is guaranteed to end at the sky.
+const SSR_SKY_SLOPE: f32 = 0.5;
+// Water gets fewer shadow rays than the ground: its surface is in motion, so a
+// traced penumbra is invisible on it, and it is the one material that can cover
+// the whole screen at a grazing angle.
+const WATER_SHADOW_TAPS: i32 = 2;
 // Deep water absorbs red first; this is the colour the albedo is pushed towards.
 const WATER_TINT = vec3<f32>(0.16, 0.42, 0.52);
 
@@ -66,14 +73,12 @@ fn to_screen(world: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, ndc.z);
 }
 
-fn scene_at(uv: vec2<f32>) -> vec3<f32> {
-    let dim = vec2<f32>(textureDimensions(scene_color));
+fn scene_at(uv: vec2<f32>, dim: vec2<f32>) -> vec3<f32> {
     let coord = vec2<i32>(clamp(uv * dim, vec2<f32>(0.0), dim - 1.0));
     return textureLoad(scene_color, coord, 0).rgb;
 }
 
-fn depth_at(uv: vec2<f32>) -> f32 {
-    let dim = vec2<f32>(textureDimensions(scene_depth));
+fn depth_at(uv: vec2<f32>, dim: vec2<f32>) -> f32 {
     let coord = vec2<i32>(clamp(uv * dim, vec2<f32>(0.0), dim - 1.0));
     return textureLoad(scene_depth, coord, 0).x;
 }
@@ -83,9 +88,14 @@ fn depth_at(uv: vec2<f32>) -> f32 {
 fn reflection(world_pos: vec3<f32>, normal: vec3<f32>, view: vec3<f32>) -> vec3<f32> {
     let ray = reflect(view, normal);
     let sky = sky_radiance(ray);
-    if (ray.y < 0.02 || distance(world_pos, u.camera.xyz) > SSR_RANGE) {
+    // Three ways out before a single tap: the ray goes down into the water, it
+    // climbs steeply enough that only sky is up there, or the surface is far
+    // enough away that a screen-space march would be mostly noise anyway.
+    if (ray.y < 0.02 || ray.y > SSR_SKY_SLOPE
+        || distance(world_pos, u.camera.xyz) > SSR_RANGE) {
         return sky;
     }
+    let dim = vec2<f32>(textureDimensions(scene_depth));
     var previous = 0.0;
     var t = 0.5;
     var hit = -1.0;
@@ -94,13 +104,13 @@ fn reflection(world_pos: vec3<f32>, normal: vec3<f32>, view: vec3<f32>) -> vec3<
         if (s.x < 0.0 || s.x > 1.0 || s.y < 0.0 || s.y > 1.0) {
             break;
         }
-        if (s.z > depth_at(s.xy) + 0.0002) {
+        if (s.z > depth_at(s.xy, dim) + 0.0002) {
             var lo = previous;
             var hi = t;
             for (var j = 0; j < SSR_REFINE; j = j + 1) {
                 let mid = (lo + hi) * 0.5;
                 let sm = to_screen(world_pos + ray * mid);
-                if (sm.z > depth_at(sm.xy) + 0.0002) {
+                if (sm.z > depth_at(sm.xy, dim) + 0.0002) {
                     hi = mid;
                 } else {
                     lo = mid;
@@ -122,7 +132,8 @@ fn reflection(world_pos: vec3<f32>, normal: vec3<f32>, view: vec3<f32>) -> vec3<
     // Fade the reflection out at the screen edges, where the information the
     // march depends on simply is not there any more.
     let edge = min(min(s.x, 1.0 - s.x), min(s.y, 1.0 - s.y));
-    return mix(sky, scene_at(s.xy), smoothstep(0.0, 0.06, edge));
+    let color_dim = vec2<f32>(textureDimensions(scene_color));
+    return mix(sky, scene_at(s.xy, color_dim), smoothstep(0.0, 0.06, edge));
 }
 
 @fragment
@@ -145,8 +156,21 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     light.foliage = 0.0;
     light.normal = normal;
 
+    // The shadow is traced once and used by both the diffuse and the glint.
+    let to_sun = sun_direction();
+    let ndotl = max(dot(normal, to_sun), 0.0);
+    let shadow = sun_shadow(
+        input.world_position,
+        flat_normal,
+        ndotl,
+        light.sky,
+        dist,
+        WATER_SHADOW_TAPS,
+    );
+
     let albedo = mix(texel.rgb, WATER_TINT, 0.55);
-    var color = shade_surface(albedo, input.world_position, normal, light, dist);
+    var color =
+        shade_surface_shadowed(albedo, input.world_position, normal, light, ndotl, shadow);
 
     // Schlick, with water's real normal-incidence reflectance.
     let facing = clamp(dot(normal, -view), 0.0, 1.0);
@@ -155,13 +179,16 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         // Seen from below the surface is a window, not a mirror.
         fresnel = fresnel * 0.25;
     }
-    let mirror = reflection(input.world_position, normal, view);
+    // Below the waterline there is no scene above to reflect, so skip the march.
+    // This has to branch rather than use `select`, which evaluates both arms.
+    var mirror = sky_radiance(reflect(view, normal));
+    if (u.params.z <= 0.5 && u.toggles.x > 0.5) {
+        mirror = reflection(input.world_position, normal, view);
+    }
     color = mix(color, mirror, clamp(fresnel, 0.0, 0.92));
 
-    // Specular glint. It follows the same shadow term as the diffuse sun, so
-    // water in a mountain's shadow does not sparkle.
-    let to_sun = sun_direction();
-    let shadow = sun_shadow(input.world_position, flat_normal, max(dot(normal, to_sun), 0.0), light.sky, dist);
+    // Specular glint, gated by the same shadow so water in a mountain's shadow
+    // does not sparkle.
     let highlight = pow(max(dot(reflect(view, normal), to_sun), 0.0), 220.0);
     color += u.sun_color.rgb * u.sun_color.w * highlight * shadow * light.sky * 2.4;
 
