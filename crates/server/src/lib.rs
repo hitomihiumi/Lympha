@@ -3,7 +3,7 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use lympha_core::config::EngineConfig;
-use lympha_core::worlds::{PlayerState, WorldMeta, WorldStore};
+use lympha_core::worlds::{DEFAULT_PLAYER_HEALTH, PlayerState, WorldMeta, WorldStore};
 use lympha_protocol::{ClientMessage, ServerMessage};
 use lympha_script::ScriptHost;
 use lympha_world::block::{BlockId, BlockRegistry};
@@ -130,6 +130,12 @@ impl Server {
             mode = %meta.game_mode,
             "world opened"
         );
+        // A player who quit while dead comes back alive rather than loading
+        // into the death screen; anything else resumes at its saved health.
+        let health = match meta.player {
+            Some(state) if state.health > 0.0 => state.health,
+            _ => DEFAULT_PLAYER_HEALTH,
+        };
         let ready = ServerMessage::WorldReady {
             slug: slug.to_string(),
             name: meta.name.clone(),
@@ -139,6 +145,7 @@ impl Server {
             yaw,
             pitch,
             day_fraction: meta.day_fraction,
+            health,
         };
         self.open = Some(OpenWorld {
             slug: slug.to_string(),
@@ -234,12 +241,14 @@ impl Server {
                         yaw,
                         pitch,
                         game_mode,
+                        health,
                     }) => {
                         if let Some(open) = &mut self.open {
                             open.meta.player = Some(PlayerState {
                                 position,
                                 yaw,
                                 pitch,
+                                health,
                             });
                             open.meta.game_mode = game_mode;
                         }
@@ -706,6 +715,7 @@ mod tests {
             position: [1.0, 90.0, 2.0],
             yaw: 0.5,
             pitch: -0.25,
+            health: 20.0,
             game_mode: GameMode::Survival,
         });
         harness.stop();

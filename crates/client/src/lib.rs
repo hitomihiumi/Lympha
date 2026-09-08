@@ -1,3 +1,4 @@
+pub mod health;
 pub mod render_world;
 pub mod ui;
 
@@ -19,6 +20,7 @@ use lympha_world::block::BlockRegistry;
 use lympha_world::{BlockPos, WorldHeight};
 use render_world::RenderWorld;
 use lympha_core::worlds::{GameMode, WorldStore, random_seed};
+use health::Vitals;
 use ui::{Screen, Settings, StatsSnapshot, UiAction, UiState};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -93,6 +95,8 @@ pub struct Client {
     worlds: WorldStore,
     /// Where the open world says the player starts, for `/spawn`.
     world_spawn: Vec3,
+    /// Survival vitals: health, air, fall tracking. Creative never touches it.
+    vitals: Vitals,
     /// Bedrock, which survival refuses to break.
     bedrock_id: Option<u16>,
     /// Last position reported to the server, so it is not told every frame.
@@ -174,6 +178,7 @@ impl Client {
             window: None,
             renderer: None,
             ui_layer: None,
+            vitals: Vitals::full(),
             egui_ctx: egui::Context::default(),
             egui_state: None,
             transparent_cursor: egui::CustomCursorImage {
@@ -291,7 +296,19 @@ impl Client {
                 self.ui.game_mode = mode;
                 if !mode.allows_flight() {
                     self.settings.flying = false;
+                } else {
+                    // Creative shrugs off whatever was killing the player.
+                    self.vitals = Vitals::full();
                 }
+                self.report_position();
+            }
+            UiAction::Respawn => {
+                // Fresh body at the world's spawn point; the server hears
+                // about it through the position report below.
+                self.vitals = Vitals::full();
+                let spawn = self.world_spawn;
+                self.place_player(spawn);
+                self.ui.close_all();
                 self.report_position();
             }
             UiAction::Give { block, count } => {
@@ -311,6 +328,9 @@ impl Client {
     /// server owns the world, but the inventory is the client's, and waiting
     /// would drop the item if the player left before the round trip landed.
     fn break_block(&mut self, pos: BlockPos) {
+        if self.vitals.is_dead() {
+            return;
+        }
         let block = self.render_world.block_at(pos);
         if block == 0 {
             return;
@@ -331,6 +351,9 @@ impl Client {
 
     /// Place the selected block, spending it in survival.
     fn place_block(&mut self, pos: BlockPos) {
+        if self.vitals.is_dead() {
+            return;
+        }
         let block = self.ui.inventory.selected_block();
         if block == 0 || self.player.body.intersects_block(pos) {
             return;
@@ -355,6 +378,7 @@ impl Client {
             yaw: self.camera.yaw,
             pitch: self.camera.pitch,
             game_mode: self.ui.game_mode,
+            health: self.vitals.health(),
         });
         self.last_position_report = Instant::now();
     }
@@ -393,6 +417,7 @@ impl Client {
                     yaw,
                     pitch,
                     day_fraction,
+                    health,
                 } => {
                     tracing::info!(world = %slug, name = %name, seed, "entering world");
                     self.world_seed = seed;
@@ -403,6 +428,13 @@ impl Client {
                     if !game_mode.allows_flight() {
                         self.settings.flying = false;
                     }
+                    // A world left while dead resurrects the player rather
+                    // than dumping the death screen on a fresh session.
+                    self.vitals = Vitals::new(if health > 0.0 {
+                        health
+                    } else {
+                        health::MAX_HEALTH
+                    });
                     self.world_spawn = Vec3::new(spawn[0], spawn[1], spawn[2]);
                     let spawn = self.world_spawn;
                     self.place_player(spawn);
@@ -434,6 +466,11 @@ impl Client {
         self.camera.pitch = self.camera.pitch.clamp(-1.55, 1.55);
         self.cursor_delta = (0.0, 0.0);
         self.camera.fov_y_degrees = self.settings.fov;
+        if self.vitals.is_dead() {
+            // The dead do not walk; the look direction still drains so the
+            // cursor does not spin the camera the moment they respawn.
+            return;
+        }
 
         let pressed =
             |keys: &HashSet<PhysicalKey>, code: KeyCode| keys.contains(&PhysicalKey::Code(code));
@@ -504,6 +541,21 @@ impl Client {
         self.player.on_ground = outcome.on_ground;
         self.camera.position = self.player.body.position + Vec3::new(0.0, EYE_HEIGHT, 0.0);
 
+        // Survival-only body bookkeeping: falls hurt, water catches them, a
+        // head underwater starts the drowning clock. Creative is untouchable.
+        if self.ui.game_mode == GameMode::Survival {
+            self.vitals.observe(
+                self.player.body.position.y,
+                self.player.on_ground,
+                self.is_submerged(),
+            );
+            self.vitals.tick(dt, self.is_head_submerged());
+            if self.vitals.is_dead() {
+                tracing::info!("player died");
+                self.ui.push(Screen::Death);
+            }
+        }
+
         self.current_hit = lympha_phys::raycast(
             self.camera.position,
             self.camera.forward(),
@@ -550,6 +602,18 @@ impl Client {
         );
         self.render_world.block_at(feet_block) == self.water_id
             || self.render_world.block_at(head_block) == self.water_id
+    }
+
+    /// Whether the head's own block is water: the drowning clock runs on the
+    /// head, while the feet decide whether the body is swimming.
+    fn is_head_submerged(&self) -> bool {
+        let head = self.player.body.position + Vec3::new(0.0, EYE_HEIGHT, 0.0);
+        let head_block = BlockPos::new(
+            head.x.floor() as i32,
+            head.y.floor() as i32,
+            head.z.floor() as i32,
+        );
+        self.render_world.block_at(head_block) == self.water_id
     }
 
     fn is_targetable(&self, pos: BlockPos) -> bool {
@@ -929,6 +993,7 @@ impl ApplicationHandler for Client {
                 let registry = self.registry.as_ref();
                 let loc = self.loc.as_ref();
                 let to_server = &self.to_server;
+                let vitals = &self.vitals;
                 let settings = &mut self.settings;
                 let mut full_output = self.egui_ctx.run_ui(raw_input, |ui| {
                     let cx = ui::UiContext {
@@ -937,6 +1002,7 @@ impl ApplicationHandler for Client {
                         icons,
                         stats: &snapshot,
                         to_server,
+                        vitals: Some(vitals),
                     };
                     ui::draw(ui, &cx, ui_state, settings);
                 });

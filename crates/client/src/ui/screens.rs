@@ -254,6 +254,35 @@ pub fn pause(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState) {
     }
 }
 
+// ---------------------------------------------------------------- death (HP=0)
+
+/// The screen between dying and respawning. Esc counts as asking to respawn:
+/// there is nothing else to do here.
+pub fn death(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState) {
+    let theme = state.theme;
+    let mut respawn = false;
+    let mut to_main = false;
+
+    let response = Overlay::new("lympha-death")
+        .width(widgets::MENU_BUTTON_WIDTH + 24.0)
+        .show(ctx, &theme, |ui| {
+            ui.vertical_centered(|ui| {
+                widgets::title(ui, &theme, cx.loc.t("menu.death_title"));
+                ui.add_space(16.0);
+                respawn = widgets::menu_button_primary(ui, &theme, cx.loc.t("menu.respawn"));
+                to_main = widgets::menu_button_danger(ui, &theme, cx.loc.t("menu.to_main"));
+                ui.add_space(8.0);
+                widgets::hint(ui, &theme, cx.loc.t("menu.death_hint"));
+            });
+        });
+
+    if respawn || response.dismissed {
+        state.request(UiAction::Respawn);
+    } else if to_main {
+        state.request(UiAction::LeaveWorld);
+    }
+}
+
 // ------------------------------------------------------------------- settings
 
 /// Settings screen, shared by the main menu and pause.
@@ -654,6 +683,7 @@ fn palette(
 
 /// Permanent on-screen elements: hotbar, crosshair and the debug panel.
 pub fn hud(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState) {
+    vitals_hud(ctx, cx, state);
     hotbar(ctx, cx, state);
     if state.world_has_input() {
         crosshair(ctx, state);
@@ -662,6 +692,58 @@ pub fn hud(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState) {
         debug_panel(ctx, cx, state);
     }
     chat_overlay(ctx, cx, state);
+}
+
+/// Hearts and, underwater, air bubbles — the strip above the hotbar.
+///
+/// Only survival draws it: creative has no health to watch.
+fn vitals_hud(ctx: &Context, cx: &UiContext<'_>, state: &UiState) {
+    let Some(vitals) = cx.vitals else {
+        return;
+    };
+    if state.game_mode != GameMode::Survival {
+        return;
+    }
+    let theme = state.theme;
+    let health = vitals.health();
+    // The hotbar below holds nine slots plus its label; this strip rides
+    // just over its top edge.
+    egui::Area::new(egui::Id::new("lympha-vitals"))
+        .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -100.0])
+        .interactable(false)
+        .show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                if vitals.air_fraction() < 1.0 {
+                    let full = (vitals.air_fraction() * 10.0).round() as usize;
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}{}",
+                            "\u{25cf}".repeat(full),
+                            "\u{25cb}".repeat(10 - full)
+                        ))
+                        .size(12.0)
+                        .color(theme.text),
+                    );
+                }
+                theme.panel_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for heart in 0..10usize {
+                            let fill = (health - heart as f32 * 2.0).clamp(0.0, 2.0);
+                            let color = if fill >= 2.0 {
+                                theme.danger
+                            } else if fill >= 1.0 {
+                                theme.danger.gamma_multiply(0.55)
+                            } else {
+                                theme.text_dim.gamma_multiply(0.35)
+                            };
+                            ui.label(
+                                egui::RichText::new("\u{2665}").size(15.0).color(color),
+                            );
+                        }
+                    });
+                });
+            });
+        });
 }
 
 /// The chat log, and its input line when open.

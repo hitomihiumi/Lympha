@@ -58,12 +58,22 @@ impl fmt::Display for GameMode {
     }
 }
 
+/// Health a fresh body starts with, and what a save predating the health
+/// field resumes with.
+pub const DEFAULT_PLAYER_HEALTH: f32 = 20.0;
+
+fn default_player_health() -> f32 {
+    DEFAULT_PLAYER_HEALTH
+}
+
 /// Where the player was standing when the world was last closed.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PlayerState {
     pub position: [f32; 3],
     pub yaw: f32,
     pub pitch: f32,
+    #[serde(default = "default_player_health")]
+    pub health: f32,
 }
 
 /// Everything about a world except its blocks.
@@ -424,6 +434,26 @@ mod tests {
         assert!(GameMode::Creative.allows_flight());
         assert!(!GameMode::Survival.allows_flight());
         assert!(GameMode::Survival.uses_inventory());
+    }
+
+    #[test]
+    fn player_health_survives_a_roundtrip_and_legacy_saves() {
+        use super::{PlayerState, DEFAULT_PLAYER_HEALTH};
+        let state = PlayerState {
+            position: [1.0, 2.0, 3.0],
+            yaw: 0.5,
+            pitch: -0.1,
+            health: 7.5,
+        };
+        let text = toml::to_string(&state).unwrap();
+        assert!((toml::from_str::<PlayerState>(&text).unwrap().health - 7.5).abs() < 1e-6);
+        // A save written before the health field existed still loads.
+        let legacy = "position = [1.0, 2.0, 3.0]
+yaw = 0.5
+pitch = -0.1
+";
+        let state = toml::from_str::<PlayerState>(legacy).unwrap();
+        assert!((state.health - DEFAULT_PLAYER_HEALTH).abs() < 1e-6);
     }
 
     #[test]

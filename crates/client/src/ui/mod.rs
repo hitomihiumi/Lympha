@@ -28,6 +28,8 @@ use lympha_core::worlds::{GameMode, WorldEntry};
 use lympha_protocol::ClientMessage;
 use lympha_world::block::BlockRegistry;
 
+use crate::health::Vitals;
+
 pub use chat::Chat;
 pub use icons::BlockIcons;
 pub use inventory::{Inventory, ItemStack, SlotRef};
@@ -44,6 +46,8 @@ pub enum Screen {
     CreateWorld,
     /// Esc menu over a running game.
     Pause,
+    /// Shown after health reaches zero; the only way out is to respawn.
+    Death,
     /// Settings, reachable from both the main menu and pause.
     Settings,
     /// Inventory: hotbar, backpack and the block palette.
@@ -83,6 +87,8 @@ pub enum UiAction {
     GoToSpawn,
     /// Switch the rules of play.
     SetGameMode(GameMode),
+    /// Rebuild the body at the world spawn after dying.
+    Respawn,
     /// Put blocks into the inventory.
     Give { block: u16, count: u16 },
     /// Empty the chat log.
@@ -225,6 +231,9 @@ pub struct UiContext<'a> {
     pub icons: Option<&'a BlockIcons>,
     pub stats: &'a StatsSnapshot,
     pub to_server: &'a Sender<ClientMessage>,
+    /// The player's vitals, when in a world; the HUD hearts read it. `None`
+    /// outside a world and in headless tests.
+    pub vitals: Option<&'a Vitals>,
 }
 
 impl UiContext<'_> {
@@ -436,6 +445,7 @@ pub fn draw(ui: &mut egui::Ui, cx: &UiContext<'_>, state: &mut UiState, settings
         Some(Screen::Worlds) => screens::worlds(&ctx, cx, state),
         Some(Screen::CreateWorld) => screens::create_world(&ctx, cx, state),
         Some(Screen::Pause) => screens::pause(&ctx, cx, state),
+        Some(Screen::Death) => screens::death(&ctx, cx, state),
         Some(Screen::Settings) => screens::settings(&ctx, cx, state, settings),
         Some(Screen::Inventory) => screens::inventory(&ctx, cx, state),
     }
@@ -527,6 +537,7 @@ mod tests {
             Some(Screen::Worlds),
             Some(Screen::CreateWorld),
             Some(Screen::Pause),
+            Some(Screen::Death),
             Some(Screen::Settings),
             Some(Screen::Inventory),
             None,
@@ -584,6 +595,7 @@ mod tests {
             screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), size)),
             ..Default::default()
         };
+        let vitals = crate::health::Vitals::full();
         let mut output = ctx.run_ui(input, |ui| {
             let cx = UiContext {
                 loc,
@@ -591,6 +603,7 @@ mod tests {
                 icons: None,
                 stats,
                 to_server,
+                vitals: Some(&vitals),
             };
             draw(ui, &cx, state, settings);
         });

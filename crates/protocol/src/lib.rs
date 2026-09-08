@@ -25,6 +25,8 @@ pub enum ClientMessage {
         yaw: f32,
         pitch: f32,
         game_mode: GameMode,
+        /// Current survival health, so it survives the session.
+        health: f32,
     },
     /// Jump the clock. `fraction` is 0..1 across one day.
     SetTime { fraction: f32 },
@@ -50,6 +52,8 @@ pub enum ServerMessage {
         yaw: f32,
         pitch: f32,
         day_fraction: f32,
+        /// Health to resume with, per the saved state.
+        health: f32,
     },
     /// The open world was saved and closed.
     WorldClosed,
