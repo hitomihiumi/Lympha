@@ -18,7 +18,7 @@ use lympha_render::{Renderer, UiFrame, UiLayer};
 use lympha_world::block::BlockRegistry;
 use lympha_world::{BlockPos, WorldHeight};
 use render_world::RenderWorld;
-use lympha_core::worlds::{WorldStore, random_seed};
+use lympha_core::worlds::{GameMode, WorldStore, random_seed};
 use ui::{Screen, Settings, StatsSnapshot, UiAction, UiState};
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -136,12 +136,27 @@ impl Client {
             WorldHeight::new(256).unwrap()
         });
         let settings = Settings::from_config(&config);
-        let ui = UiState::new(&registry, settings.tick_rate);
+        let mut ui = UiState::new(&registry, settings.tick_rate);
         let water_id = registry.by_name("water").map_or(u16::MAX, |id| id.0);
         let bedrock_id = registry.by_name("bedrock").map(|id| id.0);
         let auto_dig_at_ms = std::env::var("LYMPHA_AUTO_DIG_MS")
             .ok()
             .and_then(|value| value.parse::<u64>().ok());
+        // Test hook: drop straight into a world (the newest one, or a fresh
+        // "Smoke" world when none exist), so an automated run exercises the
+        // in-world path without driving the menus.
+        if std::env::var("LYMPHA_AUTO_WORLD").map_or(false, |value| !value.is_empty()) {
+            let store =
+                WorldStore::new(&config.world.save_dir).with_default_seed(config.world.seed);
+            match store.list().first().map(|entry| entry.slug.clone()) {
+                Some(slug) => ui.request(UiAction::OpenWorld { slug }),
+                None => ui.request(UiAction::CreateWorld {
+                    name: "Smoke".into(),
+                    seed: Some(random_seed()),
+                    game_mode: GameMode::Creative,
+                }),
+            }
+        }
         Self {
             base_title: config.window.title.clone(),
             window_size: (config.window.width, config.window.height),
