@@ -80,11 +80,16 @@ impl Overlay {
         theme: &Theme,
         add: impl FnOnce(&mut Ui) -> R,
     ) -> OverlayResponse<R> {
+        // Shrink the window on a small screen rather than spilling it over the
+        // edges; what the content then does with the narrower column is its
+        // own business (scroll areas, wrapping rows).
+        let screen_width = ctx.content_rect().width();
+        let width = self.width.min((screen_width - 32.0).max(180.0));
         let response = egui::Modal::new(self.id)
             .backdrop_color(theme.backdrop)
             .frame(theme.panel_frame())
             .show(ctx, |ui| {
-                ui.set_width(self.width);
+                ui.set_width(width);
                 add(ui)
             });
         // `should_close` must be read before the response is destructured.
@@ -207,6 +212,13 @@ pub fn committed(response: &Response) -> bool {
 }
 
 // --------------------------------------------------------------------- slots
+
+/// Slot size for a `columns`-wide grid: the base size, shrunk on narrow
+/// screens so the grid never runs off the edge.
+pub fn grid_slot_size(ctx: &egui::Context, base: f32, columns: usize) -> f32 {
+    let fits = (ctx.content_rect().width() - 56.0) / columns.max(1) as f32;
+    fits.min(base).max(24.0)
+}
 
 /// An item cell: background, border, block icon, count and hotkey number.
 ///

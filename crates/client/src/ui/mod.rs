@@ -532,7 +532,9 @@ mod tests {
             None,
         ] {
             // The inventory draws once per tab, so a broken palette view cannot
-            // hide behind the default one.
+            // hide behind the default one. Every screen also runs twice — on a
+            // roomy window and on a small one, which is what the responsive
+            // sizing has to survive.
             let tabs: Vec<PaletteTab> = if screen == Some(Screen::Inventory) {
                 PaletteTab::ROW
                     .into_iter()
@@ -543,21 +545,25 @@ mod tests {
             };
             for tab in tabs {
                 state.palette_tab = Some(tab);
-                draw_one_screen(
-                    &ctx,
-                    &registry,
-                    &loc,
-                    &to_server,
-                    &stats,
-                    &mut state,
-                    &mut settings,
-                    screen,
-                );
+                for size in [egui::vec2(1280.0, 720.0), egui::vec2(560.0, 430.0)] {
+                    draw_one_screen(
+                        &ctx,
+                        &registry,
+                        &loc,
+                        &to_server,
+                        &stats,
+                        &mut state,
+                        &mut settings,
+                        screen,
+                        size,
+                    );
+                }
             }
         }
     }
 
     /// Draws one screen through a headless egui context, asserting shapes came out.
+    #[allow(clippy::too_many_arguments)]
     fn draw_one_screen(
         ctx: &egui::Context,
         registry: &BlockRegistry,
@@ -567,6 +573,7 @@ mod tests {
         state: &mut UiState,
         settings: &mut Settings,
         screen: Option<Screen>,
+        size: egui::Vec2,
     ) {
         state.stack = screen.into_iter().collect();
         state.show_debug = true;
@@ -574,10 +581,7 @@ mod tests {
         state.chat.open = screen.is_none();
         state.chat.say("a line in the log");
         let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::pos2(0.0, 0.0),
-                egui::vec2(1280.0, 720.0),
-            )),
+            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), size)),
             ..Default::default()
         };
         let mut output = ctx.run_ui(input, |ui| {

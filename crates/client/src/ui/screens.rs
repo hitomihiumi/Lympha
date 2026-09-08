@@ -21,6 +21,9 @@ const SLOT_SIZE: f32 = 46.0;
 const PALETTE_SLOT_SIZE: f32 = 38.0;
 /// Cell size in the on-screen hotbar.
 const HUD_SLOT_SIZE: f32 = 44.0;
+/// Longest row the block palette draws, aligned with the 9-slot grids so the
+/// whole inventory keeps one column rhythm.
+const PALETTE_MAX_COLUMNS: usize = 9;
 /// Width of the world list and the world creation form.
 const WORLD_PANEL_WIDTH: f32 = 420.0;
 /// Chat lines drawn at once while the log is closed.
@@ -86,7 +89,8 @@ pub fn worlds(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState) {
                 ui.add_space(8.0);
             }
             egui::ScrollArea::vertical()
-                .max_height(320.0)
+                // The list shrinks with the screen before it ever covers it.
+                .max_height((ctx.content_rect().height() * 0.55).min(320.0).max(120.0))
                 .show(ui, |ui| {
                     for entry in &entries {
                         theme.group_frame().show(ui, |ui| {
@@ -268,7 +272,14 @@ pub fn settings(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState, settings
         .show(ctx, &theme, |ui| {
             widgets::title(ui, &theme, cx.loc.t("ui.settings_title"));
 
-            widgets::heading(ui, &theme, cx.loc.t("ui.section_graphics"));
+            // The settings outgrow short screens, so everything between the
+            // title and the back button scrolls.
+            let scroll_height = (ctx.content_rect().height() - 150.0).max(160.0);
+            egui::ScrollArea::vertical()
+                .max_height(scroll_height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    widgets::heading(ui, &theme, cx.loc.t("ui.section_graphics"));
             widgets::slider_row(
                 ui,
                 &theme,
@@ -390,6 +401,7 @@ pub fn settings(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState, settings
 
             widgets::heading(ui, &theme, cx.loc.t("ui.section_interface"));
             widgets::toggle_row(ui, &theme, cx.loc.t("ui.show_debug"), &mut show_debug);
+                });
 
             ui.add_space(14.0);
             ui.vertical_centered(|ui| {
@@ -430,6 +442,10 @@ pub fn inventory(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState) {
         .palette_tab
         .unwrap_or_else(|| default_tab(state.game_mode));
     let has_mods = (1..cx.registry.len() as u16).any(|block| cx.registry.is_mod_block(BlockId(block)));
+    // Grids shrink before a narrow window cuts them off.
+    let grid_slot = widgets::grid_slot_size(ctx, SLOT_SIZE, BACKPACK_COLUMNS);
+    let palette_slot = widgets::grid_slot_size(ctx, PALETTE_SLOT_SIZE, PALETTE_MAX_COLUMNS);
+    let palette_height = (ctx.content_rect().height() * 0.45).clamp(110.0, 236.0);
 
     let response = Overlay::new("lympha-inventory")
         .width(9.0 * (SLOT_SIZE + 8.0) + 40.0)
@@ -454,7 +470,14 @@ pub fn inventory(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState) {
                     ui.horizontal(|ui| {
                         for column in 0..BACKPACK_COLUMNS {
                             let index = row * BACKPACK_COLUMNS + column;
-                            slot_cell(ui, cx, state, SlotRef::Backpack(index), SLOT_SIZE, None);
+                            slot_cell(
+                                ui,
+                                cx,
+                                state,
+                                SlotRef::Backpack(index),
+                                grid_slot,
+                                None,
+                            );
                         }
                     });
                 }
@@ -469,9 +492,9 @@ pub fn inventory(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState) {
                 });
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical()
-                    .max_height(236.0)
+                    .max_height(palette_height)
                     .auto_shrink([false, true])
-                    .show(ui, |ui| palette(ui, cx, state, tab));
+                    .show(ui, |ui| palette(ui, cx, state, tab, palette_slot));
             }
 
             ui.add_space(8.0);
@@ -483,7 +506,7 @@ pub fn inventory(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState) {
                         cx,
                         state,
                         SlotRef::Hotbar(index),
-                        SLOT_SIZE,
+                        grid_slot,
                         Some(index),
                     );
                 }
@@ -580,39 +603,51 @@ fn tab_shows(tab: PaletteTab, block: u16, registry: &BlockRegistry) -> bool {
 
 /// Blocks for the current tab. Cells are drag sources only.
 ///
-/// A non-empty query searches every tab at once: whoever is typing is looking
-/// for a block by name, not by where it was filed.
-fn palette(ui: &mut Ui, cx: &UiContext<'_>, state: &mut UiState, tab: PaletteTab) {
+/// Rows are capped at [`PALETTE_MAX_COLUMNS`] cells and break onto the next
+/// line, so a long registry grows downwards instead of sideways. A non-empty
+/// query searches every tab at once: whoever is typing is looking for a block
+/// by name, not by where it was filed.
+fn palette(
+    ui: &mut Ui,
+    cx: &UiContext<'_>,
+    state: &mut UiState,
+    tab: PaletteTab,
+    slot_size: f32,
+) {
     let theme = state.theme;
     let query = state.palette_query.trim().to_lowercase();
     let searching = !query.is_empty();
-    ui.horizontal_wrapped(|ui| {
-        // Block 0 is air: it is not an item and never appears in the palette.
-        for block in 1..cx.registry.len() as u16 {
-            if !searching && !tab_shows(tab, block, cx.registry) {
-                continue;
+    let visible: Vec<u16> = (1..cx.registry.len() as u16)
+        .filter(|block| {
+            searching || tab_shows(tab, *block, cx.registry)
+        })
+        .filter(|block| {
+            if !searching {
+                return true;
             }
             let raw = cx
                 .registry
-                .name_of(lympha_world::block::BlockId(block))
-                .to_string();
-            let localized = cx.block_name(block);
-            if searching
-                && !raw.to_lowercase().contains(&query)
-                && !localized.to_lowercase().contains(&query)
-            {
-                continue;
+                .name_of(lympha_world::block::BlockId(*block))
+                .to_lowercase();
+            raw.contains(&query) || cx.block_name(*block).to_lowercase().contains(&query)
+        })
+        .collect();
+    for row in visible.chunks(PALETTE_MAX_COLUMNS) {
+        ui.horizontal(|ui| {
+            for block in row {
+                // Block 0 is air: it is not an item and never appears in the palette.
+                let localized = cx.block_name(*block);
+                let icon = cx.icons.and_then(|icons| icons.block(cx.registry, *block));
+                let drag_id = egui::Id::new(("lympha-palette", *block));
+                let response = ui
+                    .dnd_drag_source(drag_id, DragPayload::Block(*block), |ui| {
+                        Slot::new(slot_size).icon(icon).show(ui, &theme)
+                    })
+                    .inner;
+                response.on_hover_text(localized);
             }
-            let icon = cx.icons.and_then(|icons| icons.block(cx.registry, block));
-            let drag_id = egui::Id::new(("lympha-palette", block));
-            let response = ui
-                .dnd_drag_source(drag_id, DragPayload::Block(block), |ui| {
-                    Slot::new(PALETTE_SLOT_SIZE).icon(icon).show(ui, &theme)
-                })
-                .inner;
-            response.on_hover_text(localized);
-        }
-    });
+        });
+    }
 }
 
 // ------------------------------------------------------------------------ HUD
@@ -643,7 +678,7 @@ fn chat_overlay(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState) {
         .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(14.0, -96.0))
         .interactable(state.chat.open)
         .show(ctx, |ui| {
-            ui.set_max_width(560.0);
+            ui.set_max_width(560.0f32.min(ctx.content_rect().width() - 28.0).max(180.0));
             let lines: Vec<(String, egui::Color32)> = state
                 .chat
                 .visible()
@@ -680,7 +715,7 @@ fn chat_overlay(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState) {
                 theme.panel_frame().show(ui, |ui| {
                     let field = ui.add(
                         egui::TextEdit::singleline(&mut state.chat.input)
-                            .desired_width(520.0)
+                            .desired_width(520.0f32.min(ui.available_width()).max(60.0))
                             .hint_text(cx.loc.t("ui.chat_hint")),
                     );
                     if std::mem::take(&mut state.chat.focus_requested) {
@@ -714,6 +749,8 @@ fn chat_overlay(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState) {
 fn hotbar(ctx: &Context, cx: &UiContext<'_>, state: &UiState) {
     let theme = state.theme;
     let selected_block = state.inventory.selected_block();
+    // Nine cells must fit even a narrow window, so they shrink on demand.
+    let slot = widgets::grid_slot_size(ctx, HUD_SLOT_SIZE, HOTBAR_SLOTS);
 
     egui::Area::new(egui::Id::new("lympha-hotbar"))
         .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -14.0])
@@ -734,7 +771,7 @@ fn hotbar(ctx: &Context, cx: &UiContext<'_>, state: &UiState) {
                                 cx.icons
                                     .and_then(|icons| icons.block(cx.registry, stack.block))
                             });
-                            let mut cell = Slot::new(HUD_SLOT_SIZE)
+                            let mut cell = Slot::new(slot)
                                 .selected(index == state.inventory.selected_slot())
                                 .icon(icon)
                                 .hotkey(index);
