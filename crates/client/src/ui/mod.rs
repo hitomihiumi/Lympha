@@ -101,6 +101,12 @@ pub struct Settings {
     pub shadows: bool,
     /// Traced penumbra instead of a hard edge. Costs several rays per pixel.
     pub soft_shadows: bool,
+    /// Maximum length of a shadow ray, in blocks. Short rays are cheap but
+    /// let distant terrain keep sunlit stripes it should not have.
+    pub shadow_distance: i32,
+    /// Angular radius of the sun for the penumbra, as a tangent. 0.0 keeps
+    /// even the soft setting hard-edged.
+    pub shadow_softness: f32,
     /// Screen-space reflections on water. Water without them still reflects the
     /// sky, and costs about as much as any other surface.
     pub reflections: bool,
@@ -126,6 +132,8 @@ impl Settings {
             vsync: config.window.vsync,
             shadows: true,
             soft_shadows: true,
+            shadow_distance: lympha_render::DEFAULT_SHADOW_DISTANCE as i32,
+            shadow_softness: lympha_render::DEFAULT_SHADOW_SPREAD,
             reflections: true,
             exposure: 1.0,
             bloom: true,

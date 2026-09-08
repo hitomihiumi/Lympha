@@ -91,6 +91,7 @@ struct FrameUniforms {
     world_origin: [f32; 4],
     world_size: [f32; 4],
     toggles: [f32; 4],
+    shadow_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -131,6 +132,11 @@ pub struct FrameParams<'a, 'b> {
     /// Screen-space reflections on water. The single most expensive effect in
     /// the frame, and the first thing to turn off on a tight budget.
     pub reflections: bool,
+    /// Angular radius of the sun used for the shadow penumbra, as a tangent.
+    /// 0.0 gives hard edges even in the soft setting.
+    pub shadow_spread: f32,
+    /// Maximum length of a shadow ray in blocks.
+    pub shadow_distance: f32,
 }
 
 pub struct UiFrame<'layer, 'prims> {
@@ -143,8 +149,10 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Floating point, so a torch flame and a sunlit wall keep their real ratio all
 /// the way to the tonemap.
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-/// Maximum length of a shadow ray in blocks, mirrored into `uniforms.sun_dir.w`.
-const SUN_TRACE_DISTANCE: f32 = 34.0;
+/// Default maximum length of a shadow ray in blocks, until settings say otherwise.
+pub const DEFAULT_SHADOW_DISTANCE: f32 = 34.0;
+/// Default angular radius of the shadowed sun, as a tangent.
+pub const DEFAULT_SHADOW_SPREAD: f32 = 0.05;
 /// Bloom mip levels below half resolution. Four reaches wide enough to glow.
 const BLOOM_MIPS: usize = 4;
 
@@ -1348,7 +1356,7 @@ impl Renderer {
                 frame_params.sun_dir[0],
                 frame_params.sun_dir[1],
                 frame_params.sun_dir[2],
-                SUN_TRACE_DISTANCE,
+                frame_params.shadow_distance.clamp(8.0, 96.0),
             ],
             sun_color: [
                 frame_params.sun_color[0],
@@ -1397,6 +1405,17 @@ impl Renderer {
                 0.0,
                 0.0,
                 0.0,
+            ],
+            shadow_params: [
+                // The penumbra angle; clamped so a typo in settings cannot
+                // smear shadows across the whole terrain.
+                frame_params.shadow_spread.clamp(0.0, 0.2),
+                0.0,
+                // The fades ride the view distance rather than fixed numbers:
+                // shadows should dissolve before the chunks do at any render
+                // distance.
+                (fog_start * 0.65).min(62.0),
+                fog_end.min(96.0),
             ],
         };
         self.queue

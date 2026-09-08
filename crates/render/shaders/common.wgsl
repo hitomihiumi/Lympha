@@ -30,6 +30,10 @@ struct Uniforms {
     world_size: vec4<f32>,
     // x screen-space water reflections on/off. The rest is spare.
     toggles: vec4<f32>,
+    // Shadow tuning: x sun angular spread (penumbra tangent), y shadow ray
+    // length in blocks, z where shadow rays start fading with distance,
+    // w where they stop being traced at all.
+    shadow_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -45,15 +49,8 @@ const LANTERN_COLOR = vec3<f32>(1.0, 0.74, 0.46);
 const EMISSIVE_GAIN: f32 = 3.2;
 // Bounced light that never reaches zero, so an unlit cave is dark but not a void.
 const CAVE_FLOOR = vec3<f32>(0.006, 0.007, 0.011);
-// Where shadow rays start fading out, and where they stop being traced at all.
-const SHADOW_FADE_NEAR: f32 = 62.0;
-const SHADOW_FADE_FAR: f32 = 96.0;
 // Below this distance the full tap count is used, above it fewer.
 const SHADOW_SOFT_DISTANCE: f32 = 28.0;
-// Angular radius of the sun used for the penumbra, as a tangent. The real sun
-// subtends about a quarter of a degree; at block scale that softens nothing, so
-// this is deliberately wider.
-const SUN_SPREAD: f32 = 0.05;
 // A ray this dim is treated as fully blocked, which ends the walk early.
 const SHADOW_CUTOFF: f32 = 0.035;
 // How far two probe rays may disagree before the rest of the disc is worth
@@ -182,6 +179,12 @@ fn trace_sun(p0: vec3<f32>, dir: vec3<f32>, max_dist: f32) -> f32 {
     var light = 1.0;
     // A DDA crosses at most one boundary per axis per block of distance.
     let steps = i32(ceil(max_dist * 1.8)) + 2;
+    // The window is a convex box and the ray is straight, so once the walk
+    // leaves it, it never comes back. Everything out there reads as clear
+    // anyway; stopping here instead of walking to max_dist is what keeps rays
+    // that leave over the top or sideways from costing their full length.
+    let window_origin = vec3<i32>(u.world_origin.xyz);
+    let window_end = window_origin + vec3<i32>(u.world_size.xyz);
     for (var i = 0; i < steps; i = i + 1) {
         if (tmax.x < tmax.y && tmax.x < tmax.z) {
             t = tmax.x;
@@ -196,7 +199,7 @@ fn trace_sun(p0: vec3<f32>, dir: vec3<f32>, max_dist: f32) -> f32 {
             pos.z = pos.z + i32(sgn.z);
             tmax.z = tmax.z + delta.z;
         }
-        if (t > max_dist) {
+        if (t > max_dist || any(pos < window_origin) || any(pos >= window_end)) {
             break;
         }
         let opacity = voxel_opacity(pos);
@@ -230,7 +233,9 @@ fn sun_shadow(
     if (u.params.x < 0.5 || ndotl <= 0.0 || sky <= 0.004 || u.sun_color.w <= 0.02) {
         return 1.0;
     }
-    let fade = 1.0 - smoothstep(SHADOW_FADE_NEAR, SHADOW_FADE_FAR, dist);
+    let fade_near = u.shadow_params.z;
+    let fade_far = u.shadow_params.w;
+    let fade = 1.0 - smoothstep(fade_near, fade_far, dist);
     if (fade <= 0.001) {
         return 1.0;
     }
@@ -252,9 +257,14 @@ fn sun_shadow(
     if (u.params.x > 1.5) {
         if (dist < SHADOW_SOFT_DISTANCE) {
             taps = 4;
-        } else if (dist < SHADOW_FADE_NEAR * 0.6) {
+        } else if (dist < fade_near * 0.6) {
             taps = 2;
         }
+    }
+    // A spread of zero makes every tap the same ray: the soft setting then
+    // costs four times as much for exactly the hard answer.
+    if (u.shadow_params.x < 0.004) {
+        taps = 1;
     }
     // A caller that cannot show a penumbra anyway pays for fewer rays. Water is
     // the case that matters: its surface is already moving, and it is the one
@@ -265,28 +275,34 @@ fn sun_shadow(
     // it stays put instead of crawling when the camera moves.
     let rotation = hash13(floor(world_pos * 12.0)) * 6.2831853;
 
-    // Spreading the direction rather than the origin is what gives contact
-    // hardening for free: rays that travel further before hitting something have
-    // drifted further apart, so a distant occluder blurs and one touching the
-    // surface stays sharp. Golden angle keeps any number of taps evenly spread.
-    var sum = 0.0;
-    var probes = 0;
-    for (var i = 0; i < taps; i = i + 1) {
+    // The first tap always rides the exact sun direction: the geometric shadow
+    // edge is where precision matters most, and a lone tap at quality 1 would
+    // otherwise wander off-centre by half the disc. Spreading the direction of
+    // the remaining taps rather than their origin is what gives contact
+    // hardening for free: rays that travel further before hitting something
+    // have drifted further apart, so a distant occluder blurs and one touching
+    // the surface stays sharp. Golden angle keeps any number of taps evenly
+    // spread over the rest of the disc.
+    let spread = u.shadow_params.x;
+    var sum = trace_sun(p0, to_sun, u.sun_dir.w);
+    var probes = 1;
+    for (var i = 1; i < taps; i = i + 1) {
         let angle = rotation + f32(i) * 2.3999632;
-        let radius = sqrt((f32(i) + 0.5) / f32(taps)) * SUN_SPREAD;
+        let radius = sqrt(f32(i) / f32(taps)) * spread;
         let ray = normalize(to_sun + tangent * (cos(angle) * radius) + bitangent * (sin(angle) * radius));
         let visible = trace_sun(p0, ray, u.sun_dir.w);
         sum = sum + visible;
         probes = probes + 1;
-        // Two probes that agree mean the whole disc sees the same thing, so the
-        // rest of the taps would only confirm it. They are worth casting on a
-        // penumbra edge, which is exactly where the probes disagree. Most of the
-        // screen is not an edge, so this is most of the cost.
+        // Two results that agree mean the whole disc sees the same thing, so
+        // the remaining taps would only confirm it. They disagree exactly on a
+        // penumbra edge, which is the one place the extra rays earn their keep.
+        // Most of the screen is not an edge, so this is most of the cost.
         if (probes == 2 && abs(sum * 0.5 - visible) < SHADOW_AGREEMENT) {
             break;
         }
     }
-    return mix(1.0, sum / f32(probes), fade);
+    let lit = sum / f32(probes);
+    return mix(1.0, lit, fade);
 }
 
 // Torch falloff. Block light arrives as level/15; the exponential curve keeps a

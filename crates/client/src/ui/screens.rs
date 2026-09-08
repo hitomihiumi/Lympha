@@ -291,6 +291,20 @@ pub fn settings(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState, settings
                     cx.loc.t("ui.soft_shadows"),
                     &mut settings.soft_shadows,
                 );
+                widgets::slider_row(
+                    ui,
+                    &theme,
+                    cx.loc.t("ui.shadow_distance"),
+                    &mut settings.shadow_distance,
+                    12..=64,
+                );
+                widgets::slider_row(
+                    ui,
+                    &theme,
+                    cx.loc.t("ui.shadow_softness"),
+                    &mut settings.shadow_softness,
+                    0.0..=0.2,
+                );
             }
             widgets::toggle_row(ui, &theme, cx.loc.t("ui.bloom"), &mut settings.bloom);
             widgets::toggle_row(

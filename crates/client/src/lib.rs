@@ -986,6 +986,8 @@ impl ApplicationHandler for Client {
                     lantern: self.settings.lantern,
                     bloom: if self.settings.bloom { 0.55 } else { 0.0 },
                     reflections: self.settings.reflections,
+                    shadow_spread: self.settings.shadow_softness,
+                    shadow_distance: self.settings.shadow_distance as f32,
                     view_distance: (self.settings.render_distance
                         * lympha_world::SECTION_SIZE as i32)
                         as f32,
