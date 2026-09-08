@@ -1,3 +1,4 @@
+pub mod entities;
 pub mod health;
 pub mod render_world;
 pub mod ui;
@@ -97,6 +98,8 @@ pub struct Client {
     world_spawn: Vec3,
     /// Survival vitals: health, air, fall tracking. Creative never touches it.
     vitals: Vitals,
+    /// Loose item drops lying in the world.
+    drops: entities::DroppedItems,
     /// Bedrock, which survival refuses to break.
     bedrock_id: Option<u16>,
     /// Last position reported to the server, so it is not told every frame.
@@ -179,6 +182,7 @@ impl Client {
             renderer: None,
             ui_layer: None,
             vitals: Vitals::full(),
+            drops: entities::DroppedItems::new(),
             egui_ctx: egui::Context::default(),
             egui_state: None,
             transparent_cursor: egui::CustomCursorImage {
@@ -224,6 +228,7 @@ impl Client {
         let height = WorldHeight::new(self.world_height_blocks)
             .unwrap_or_else(|| WorldHeight::new(256).expect("256 is valid"));
         self.render_world = RenderWorld::new(height, Arc::clone(&self.registry));
+        self.drops.clear();
         if let Some(renderer) = &mut self.renderer {
             renderer.clear_sections();
         }
@@ -322,11 +327,11 @@ impl Client {
         true
     }
 
-    /// Break the block being looked at, collecting it in survival.
+    /// Break the block being looked at.
     ///
-    /// The pickup happens here rather than on the server's confirmation: the
-    /// server owns the world, but the inventory is the client's, and waiting
-    /// would drop the item if the player left before the round trip landed.
+    /// In survival the block pops out as a drop the player walks over to
+    /// collect, rather than teleporting into the inventory. The drop lives on
+    /// the client, like the inventory it feeds.
     fn break_block(&mut self, pos: BlockPos) {
         if self.vitals.is_dead() {
             return;
@@ -340,11 +345,15 @@ impl Client {
                 self.ui.chat.error(self.loc.t("ui.unbreakable").to_string());
                 return;
             }
-            let left = self.ui.inventory.add(block, 1);
-            if left > 0 {
-                self.ui.chat.error(self.loc.t("ui.inventory_full").to_string());
-                return;
-            }
+            // A scatter burst up and sideways, steered deterministically by
+            // the block position so the same break always scatters the same way.
+            let angle = (pos.x as f32 * 12.9898 + pos.z as f32 * 78.233 + pos.y as f32 * 3.71)
+                .fract()
+                * std::f32::consts::TAU;
+            let velocity = Vec3::new(angle.sin() * 1.4, 2.4, angle.cos() * 1.4);
+            let center =
+                Vec3::new(pos.x as f32 + 0.5, pos.y as f32 + 0.375, pos.z as f32 + 0.5);
+            self.drops.spawn(block, 1, center, velocity);
         }
         let _ = self.to_server.send(ClientMessage::SetBlock { pos, block: 0 });
     }
@@ -583,6 +592,32 @@ impl Client {
                 } else {
                     tracing::warn!("auto dig: no block below spawn");
                 }
+            }
+        }
+    }
+
+    /// Advance the loose drops and collect whatever reached the player.
+    fn update_drops(&mut self, dt: f32) {
+        // Field-disjoint borrows: the inventory is read by the magnet, the
+        // drops are advanced, the world is read for collisions.
+        let wants = |block: u16| {
+            self.ui.game_mode.uses_inventory() && self.ui.inventory.has_room(block)
+        };
+        let player = self.player.body.position;
+        let collected = self
+            .drops
+            .update(dt, &self.render_world, player, wants);
+        for (block, count) in collected {
+            let left = self.ui.inventory.add(block, count);
+            if left > 0 {
+                // The inventory filled up between the magnet check and now;
+                // toss the remainder back out rather than destroying it.
+                self.drops.spawn(
+                    block,
+                    left,
+                    player + Vec3::new(0.0, 0.6, 0.0),
+                    Vec3::new(0.0, 1.5, 0.0),
+                );
             }
         }
     }
@@ -947,6 +982,7 @@ impl ApplicationHandler for Client {
                 // as long as the menu is up.
                 if self.ui.in_world {
                     self.update_player(dt);
+                    self.update_drops(dt);
                 }
                 self.stream_chunks();
 
@@ -1040,6 +1076,12 @@ impl ApplicationHandler for Client {
                 let highlight = self
                     .current_hit
                     .map(|hit| [hit.block.x as f32, hit.block.y as f32, hit.block.z as f32]);
+                // Rebuild the drop cubes for this frame; a few hundred
+                // vertices at most.
+                {
+                    let (verts, inds) = self.render_world.drop_mesh(&self.drops);
+                    renderer.upload_entities(&verts, &inds);
+                }
                 let daylight = lympha_world::daylight::compute(self.day_fraction);
                 let eye_block = BlockPos::new(
                     self.camera.position.x.floor() as i32,

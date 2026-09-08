@@ -392,6 +392,8 @@ pub struct Renderer {
     highlight_offset_bg: wgpu::BindGroup,
     highlight_verts: wgpu::Buffer,
     targets: Targets,
+    /// Item-drop cubes, rebuilt every frame. `None` when nothing is on the ground.
+    entity_mesh: Option<MeshBuffers>,
     shadow_quality: f32,
     started: Instant,
     store: SectionStore,
@@ -1070,6 +1072,7 @@ impl Renderer {
             highlight_offset_bg,
             highlight_verts,
             targets,
+            entity_mesh: None,
             shadow_quality: 2.0,
             started: Instant::now(),
             store: SectionStore::default(),
@@ -1246,6 +1249,32 @@ impl Renderer {
 
     pub fn remove_section(&mut self, pos: SectionPos) {
         self.store.sections.remove(&pos);
+    }
+
+    /// Replace the item-drop mesh drawn after the terrain. Cheap by design:
+    /// a handful of drops is a few hundred vertices rebuilt per frame.
+    pub fn upload_entities(&mut self, vertices: &[BlockVertex], indices: &[u32]) {
+        if indices.is_empty() {
+            self.entity_mesh = None;
+            return;
+        }
+        self.entity_mesh = Some(MeshBuffers {
+            vertices: self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("lympha-entities"),
+                    contents: bytemuck::cast_slice(vertices),
+                    usage: wgpu::BufferUsages::VERTEX,
+                }),
+            indices: self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("lympha-entities-index"),
+                    contents: bytemuck::cast_slice(indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                }),
+            index_count: indices.len() as u32,
+        });
     }
 
     /// Drop every uploaded section.
@@ -1516,6 +1545,13 @@ impl Renderer {
                     pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..mesh.index_count, 0, 0..1);
                 }
+            }
+            // Item drops ride the terrain pipeline: same atlas, same lighting,
+            // same depth test as everything else in the world pass.
+            if let Some(mesh) = &self.entity_mesh {
+                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
             }
             if highlight.is_some() {
                 pass.set_pipeline(&self.highlight_pipeline);

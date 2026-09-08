@@ -1,15 +1,33 @@
 use crossbeam_channel::{Receiver, Sender};
+use glam::Vec3;
 use lympha_mesh::{
-    BLOCK_LIGHT_RADIUS, BLOCK_LIGHT_VOLUME, BlockLightField, MAX_LIGHT, PADDED_AREA, PADDED_SIZE,
-    PaddedBlocks, SectionLight, block_light_index, column_index, mesh_section,
+    ATLAS_TILES, BLOCK_LIGHT_RADIUS, BLOCK_LIGHT_VOLUME, BlockLightField, MAX_LIGHT, PADDED_AREA,
+    PADDED_SIZE, PaddedBlocks, SectionLight, BlockVertex, block_light_index, column_index,
+    mesh_section,
 };
 use lympha_protocol::ClientMessage;
 use lympha_render::camera::Camera;
-use lympha_world::block::{BlockId, BlockRegistry};
+use lympha_world::block::{BlockId, BlockRegistry, Face};
 use lympha_world::chunk::{Chunk, World};
 use lympha_world::{BlockPos, ChunkPos, SECTION_SIZE, SectionPos, WorldHeight};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+
+use crate::entities::{DroppedItems, DROP_SIZE};
+
+/// Unit-cube corners per face, counter-clockwise seen from outside, matching
+/// the terrain pipeline's backface culling. Order within a face is
+/// bottom-left, bottom-right, top-right, top-left.
+const DROP_FACES: [(Face, [[f32; 3]; 4]); 6] = [
+    (Face::PosX, [[1.0, 0.0, 1.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0]]),
+    (Face::NegX, [[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 1.0], [0.0, 1.0, 0.0]]),
+    (Face::PosY, [[0.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]),
+    (Face::NegY, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]]),
+    (Face::PosZ, [[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]]),
+    (Face::NegZ, [[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]]),
+];
+/// Atlas corner for each face corner, v flipped so tile tops stay on top.
+const DROP_UVS: [[f32; 2]; 4] = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
 
 /// How many chunk columns are uploaded into the GPU opacity window per frame.
 ///
@@ -451,6 +469,59 @@ impl RenderWorld {
         self.shadow_opacity.get(block).copied().unwrap_or(255)
     }
 
+    /// World-space mesh for the item drops: one small spinning cube each,
+    /// textured from the block it is made of.
+    ///
+    /// Rebuilt every frame on the CPU — a handful of drops is a few hundred
+    /// vertices, far below what the mesh jobs push for a single section. Full
+    /// sky light on every face: sampling the real light field per drop is not
+    /// worth it for a quarter-block cube that is usually in the open; emissive
+    /// blocks still glow, and the sun shadow term comes from the shader.
+    pub fn drop_mesh(&self, drops: &DroppedItems) -> (Vec<BlockVertex>, Vec<u32>) {
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        for drop in drops.iter() {
+            let def = self.registry.def(BlockId(drop.block));
+            let (sin, cos) = drop.spin.sin_cos();
+            // A gentle hover so resting cubes do not look nailed to the floor.
+            let bob = (drop.age * 2.5).sin() * 0.03 + 0.06;
+            let center = drop.center() + Vec3::new(0.0, bob, 0.0);
+            for (face, corners) in DROP_FACES {
+                let tile = def.textures[face as usize];
+                let tile_u = (tile % ATLAS_TILES as u8) as f32;
+                let tile_v = (tile / ATLAS_TILES as u8) as f32;
+                let inv = 1.0 / ATLAS_TILES as f32;
+                // Half a texel inward, so mip blending never bleeds a
+                // neighbour material onto the drop.
+                let pad = inv / 64.0;
+                let base = vertices.len() as u32;
+                for (corner, uv) in corners.iter().zip(DROP_UVS) {
+                    let local =
+                        Vec3::new(corner[0] - 0.5, corner[1] - 0.5, corner[2] - 0.5) * DROP_SIZE;
+                    let spun = Vec3::new(
+                        local.x * cos - local.z * sin,
+                        local.y,
+                        local.x * sin + local.z * cos,
+                    );
+                    let p = center + spun;
+                    let u = tile_u * inv + pad + uv[0] * (inv - 2.0 * pad);
+                    let v = tile_v * inv + pad + uv[1] * (inv - 2.0 * pad);
+                    vertices.push(BlockVertex::new(
+                        [p.x, p.y, p.z],
+                        [u, v],
+                        1.0,
+                        1.0,
+                        0.0,
+                        face as u32,
+                        def.emissive,
+                    ));
+                }
+                indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+        }
+        (vertices, indices)
+    }
+
     /// Shadow opacity for a whole chunk column, in the `y + height * (x + 16 * z)`
     /// layout `Renderer::write_voxels` expects for a `[16, height, 16]` region.
     ///
@@ -818,6 +889,35 @@ mod tests {
             }
         }
         assert!(lit, "glowstone must light nearby geometry");
+    }
+
+    #[test]
+    fn drop_mesh_builds_one_small_cube_per_drop() {
+        let world = render_world();
+        let mut drops = crate::entities::DroppedItems::new();
+        drops.spawn(1, 1, glam::Vec3::new(10.0, 60.0, 10.0), glam::Vec3::ZERO);
+        drops.spawn(3, 1, glam::Vec3::new(12.0, 60.0, 10.0), glam::Vec3::ZERO);
+        let (vertices, indices) = world.drop_mesh(&drops);
+        assert_eq!(vertices.len(), 48, "24 vertices per cube");
+        assert_eq!(indices.len(), 72, "36 indices per cube");
+        let centers = [
+            drops.iter().next().unwrap().center(),
+            drops.iter().nth(1).unwrap().center(),
+        ];
+        for vertex in &vertices {
+            let p = glam::Vec3::from(vertex.position);
+            assert!(
+                centers
+                    .iter()
+                    .any(|c| p.distance(*c) < crate::entities::DROP_SIZE * 0.87 + 0.1),
+                "vertex {p:?} sits inside one of the cubes"
+            );
+            let (u, v) = (vertex.uv[0], vertex.uv[1]);
+            assert!((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v));
+            assert!(vertex.normal() <= 5, "a cube face, not foliage");
+        }
+        let empty = world.drop_mesh(&crate::entities::DroppedItems::new());
+        assert!(empty.0.is_empty() && empty.1.is_empty());
     }
 
     #[test]

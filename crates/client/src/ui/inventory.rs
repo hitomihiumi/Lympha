@@ -177,6 +177,22 @@ impl Inventory {
         self.set(slot, None);
     }
 
+    /// Whether at least one more of `block` would fit somewhere.
+    ///
+    /// The item-drop magnets ask this before pulling a drop in: a full
+    /// inventory leaves the cube lying on the ground instead of yo-yoing it.
+    pub fn has_room(&self, block: u16) -> bool {
+        if block == 0 {
+            return false;
+        }
+        self.hotbar.iter().chain(self.backpack.iter()).any(|slot| {
+            match slot {
+                None => true,
+                Some(stack) => stack.block == block && stack.count < STACK_MAX,
+            }
+        })
+    }
+
     /// Put items in, filling part-full stacks of the same block first.
     ///
     /// Returns what did not fit, so a caller in survival can tell the player the
@@ -305,6 +321,23 @@ mod tests {
             "the first stack filled up"
         );
         assert_eq!(inventory.get(SlotRef::Hotbar(0)).unwrap().count, 14);
+    }
+
+    #[test]
+    fn has_room_tracks_partial_stacks_and_air() {
+        let mut inventory = inventory();
+        assert!(inventory.has_room(1), "an empty inventory takes anything");
+        for slot in 0..HOTBAR_SLOTS {
+            inventory.set(SlotRef::Hotbar(slot), Some(ItemStack::new(1, STACK_MAX)));
+        }
+        for slot in 0..BACKPACK_SLOTS {
+            inventory.set(SlotRef::Backpack(slot), Some(ItemStack::new(1, STACK_MAX)));
+        }
+        assert!(!inventory.has_room(2), "full of something else");
+        assert!(!inventory.has_room(1), "even matching stacks are full");
+        inventory.set(SlotRef::Backpack(4), Some(ItemStack::new(2, STACK_MAX - 3)));
+        assert!(inventory.has_room(2), "a part-full stack of the block has room");
+        assert!(!inventory.has_room(0), "air is not an item");
     }
 
     #[test]
