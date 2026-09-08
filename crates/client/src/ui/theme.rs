@@ -61,7 +61,7 @@ impl Theme {
         text_dim: Color32::from_rgb(146, 152, 163),
         danger: Color32::from_rgb(188, 92, 84),
         slot: Color32::from_rgb(31, 34, 41),
-        slot_hover: Color32::from_rgb(46, 51, 61),
+        slot_hover: Color32::from_rgb(62, 72, 88),
         radius: 5,
         padding: 14,
     };
@@ -86,6 +86,19 @@ impl Theme {
             .stroke(Stroke::new(1.0, self.panel_border))
             .corner_radius(self.corner())
             .inner_margin(Margin::same(8))
+    }
+
+    /// A light frame for permanent overlays: the hotbar, the chat log.
+    ///
+    /// Solid panels read as slabs bolted onto the world when they sit on
+    /// screen for hours; these are barely-there translucent sheets that keep
+    /// text legible without boxing the view in.
+    pub fn hud_frame(&self) -> egui::Frame {
+        egui::Frame::new()
+            .fill(Color32::from_rgba_premultiplied(14, 16, 20, 96))
+            .stroke(Stroke::new(1.0, self.panel_border.gamma_multiply(0.45)))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::same(6))
     }
 
     /// Writes the theme into the egui context. Called once during setup.
@@ -131,6 +144,9 @@ impl Theme {
             spacing.button_padding = egui::vec2(10.0, 6.0);
             spacing.slider_width = 160.0;
             spacing.indent = 14.0;
+            // Half a second of wait makes hover tooltips feel broken; the
+            // inventory lives on them.
+            style.interaction.tooltip_delay = 0.05;
         });
     }
 }

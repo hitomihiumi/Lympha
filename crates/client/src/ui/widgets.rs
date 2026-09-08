@@ -282,6 +282,10 @@ impl<'a> Slot<'a> {
         };
         let stroke = if self.selected {
             Stroke::new(2.0, theme.accent)
+        } else if response.hovered() {
+            // A visible hover ring: the fill shift alone is too subtle over a
+            // dark panel, and this is what tells "this cell is listening".
+            Stroke::new(1.5, theme.text.gamma_multiply(0.65))
         } else {
             Stroke::new(1.0, theme.panel_border)
         };

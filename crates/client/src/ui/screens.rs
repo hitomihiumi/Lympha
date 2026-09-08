@@ -725,22 +725,20 @@ fn vitals_hud(ctx: &Context, cx: &UiContext<'_>, state: &UiState) {
                         .color(theme.text),
                     );
                 }
-                theme.panel_frame().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        for heart in 0..10usize {
-                            let fill = (health - heart as f32 * 2.0).clamp(0.0, 2.0);
-                            let color = if fill >= 2.0 {
-                                theme.danger
-                            } else if fill >= 1.0 {
-                                theme.danger.gamma_multiply(0.55)
-                            } else {
-                                theme.text_dim.gamma_multiply(0.35)
-                            };
-                            ui.label(
-                                egui::RichText::new("\u{2665}").size(15.0).color(color),
-                            );
-                        }
-                    });
+                // Bare hearts: a box around them was one dark slab too many
+                // over the world.
+                ui.horizontal(|ui| {
+                    for heart in 0..10usize {
+                        let fill = (health - heart as f32 * 2.0).clamp(0.0, 2.0);
+                        let color = if fill >= 2.0 {
+                            theme.danger
+                        } else if fill >= 1.0 {
+                            theme.danger.gamma_multiply(0.55)
+                        } else {
+                            theme.text_dim.gamma_multiply(0.35)
+                        };
+                        ui.label(egui::RichText::new("\u{2665}").size(15.0).color(color));
+                    }
                 });
             });
         });
@@ -781,7 +779,7 @@ fn chat_overlay(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState) {
                 &lines[start..]
             };
             if !shown.is_empty() {
-                theme.panel_frame().show(ui, |ui| {
+                theme.hud_frame().show(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .max_height(220.0)
                         .stick_to_bottom(true)
@@ -794,7 +792,7 @@ fn chat_overlay(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState) {
             }
             if state.chat.open {
                 ui.add_space(4.0);
-                theme.panel_frame().show(ui, |ui| {
+                theme.hud_frame().show(ui, |ui| {
                     let field = ui.add(
                         egui::TextEdit::singleline(&mut state.chat.input)
                             .desired_width(520.0f32.min(ui.available_width()).max(60.0))
@@ -846,7 +844,7 @@ fn hotbar(ctx: &Context, cx: &UiContext<'_>, state: &UiState) {
                             .color(theme.text),
                     );
                 }
-                theme.panel_frame().show(ui, |ui| {
+                theme.hud_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         for (index, stack) in state.inventory.hotbar().iter().enumerate() {
                             let icon = stack.and_then(|stack| {
