@@ -3,12 +3,14 @@
 //! A column is built in four passes, in this order:
 //!
 //! 1. **shape** - [`TerrainGenerator::surface_height`] decides where the ground
-//!    is, from a warped continent field plus ridged mountain chains;
+//!    is, from a warped continent field plus ridged mountain chains, then
+//!    [`TerrainGenerator::river_carved`] cuts river channels into it;
 //! 2. **climate** - temperature and moisture pick the [`Biome`], which decides
 //!    what the ground is made of;
 //! 3. **fill** - stone with its variants and ores, then the soil layers, then
 //!    sea water up to [`SEA_LEVEL`], with caves carved out;
-//! 4. **decoration** - trees and plants, chosen by biome.
+//! 4. **decoration** - trees and plants, chosen by biome, then the structures
+//!    a chunk rolled for itself (ruins, desert pyramids).
 //!
 //! Everything is a pure function of the seed and the world position, so a chunk
 //! generates identically no matter when or in what order it is asked for.
@@ -76,6 +78,11 @@ pub struct TerrainBlocks {
     pub flower_yellow: BlockId,
     pub mushroom_red: BlockId,
     pub mushroom_brown: BlockId,
+    pub cobblestone: BlockId,
+    pub mossy_cobblestone: BlockId,
+    pub stone_bricks: BlockId,
+    pub glowstone: BlockId,
+    pub torch: BlockId,
 }
 
 impl TerrainBlocks {
@@ -112,6 +119,11 @@ impl TerrainBlocks {
             flower_yellow: get("flower_yellow")?,
             mushroom_red: get("mushroom_red")?,
             mushroom_brown: get("mushroom_brown")?,
+            cobblestone: get("cobblestone")?,
+            mossy_cobblestone: get("mossy_cobblestone")?,
+            stone_bricks: get("stone_bricks")?,
+            glowstone: get("glowstone")?,
+            torch: get("torch")?,
         })
     }
 }
@@ -139,6 +151,20 @@ const DEEP_LEVEL: i32 = 40;
 /// chunk that grew them. Chunks generate independently, and a tree that spilled
 /// over the border would be sliced off by whichever chunk generated second.
 const DECORATION_MARGIN: i32 = 3;
+/// How deep a river channel cuts below the sea surface at its centre.
+const RIVER_DEPTH: i32 = 2;
+/// Half-width of the river channel proper, in the river noise field. The banks
+/// fade out over the following stretch, which is what slopes them.
+const RIVER_CORE: f32 = 0.022;
+/// Where the river influence ends entirely.
+const RIVER_BANK: f32 = 0.055;
+/// Rivers are carved down to near sea level, which is a canyon through high
+/// ground; past this elevation the channel dries up instead.
+const RIVER_MAX_SOURCE: i32 = 88;
+/// Chance, per chunk, of an old ruin rising from a temperate biome.
+const RUIN_CHANCE: f32 = 0.020;
+/// Chance, per chunk, of a desert chunk carrying a pyramid.
+const PYRAMID_CHANCE: f32 = 0.045;
 
 impl TerrainGenerator {
     pub fn new(seed: u64, height: WorldHeight, blocks: TerrainBlocks) -> Self {
@@ -162,24 +188,203 @@ impl TerrainGenerator {
                 let wx = origin.x + lx;
                 let wz = origin.z + lz;
                 let surface = self.surface_height(wx, wz);
+                let ground = self.river_carved(wx, wz, surface);
+                let river = ground < surface;
                 let biome = self.biome_at(wx, wz);
-                self.fill_column(&mut chunk, wx, wz, surface, biome);
-                self.flood_column(&mut chunk, wx, wz, surface, biome);
+                self.fill_column(&mut chunk, wx, wz, ground, biome, river);
+                self.flood_column(&mut chunk, wx, wz, ground, biome);
                 let inset = DECORATION_MARGIN..16 - DECORATION_MARGIN;
                 if inset.contains(&lx)
                     && inset.contains(&lz)
-                    && surface > SEA_LEVEL
-                    && surface + 12 < ceiling
+                    && ground > SEA_LEVEL
+                    && ground + 12 < ceiling
                 {
-                    self.decorate(&mut chunk, wx, wz, surface, biome);
+                    self.decorate(&mut chunk, wx, wz, ground, biome);
                 }
             }
         }
+        self.place_structure(&mut chunk, pos);
         chunk
     }
 
+    /// The surface a river leaves behind: the source height blended down into
+    /// the channel bed, or the source itself where no river runs.
+    ///
+    /// Blending rather than a hard carve is what slopes the banks; the bed sits
+    /// below sea level, so [`TerrainGenerator::flood_column`] fills it with
+    /// standing water all by itself.
+    fn river_carved(&self, x: i32, z: i32, surface: i32) -> i32 {
+        // A wide, slow field: rivers wander over hundreds of blocks.
+        let n = fbm2(x as f32 * 0.0028, z as f32 * 0.0028, self.seed ^ 0x5A, 3);
+        let d = (n - 0.5).abs();
+        let mut f = ((RIVER_BANK - d) / (RIVER_BANK - RIVER_CORE)).clamp(0.0, 1.0);
+        f = f * f * (3.0 - 2.0 * f);
+        if f <= 0.0 {
+            return surface;
+        }
+        // No canyons through the mountains and no carving of the sea floor:
+        // past the fade the channel narrows to nothing, and the bed never
+        // raises ground.
+        f *= 1.0 - smoothstep(
+            (RIVER_MAX_SOURCE - 22) as f32,
+            RIVER_MAX_SOURCE as f32,
+            surface as f32,
+        );
+        if f <= 0.0 {
+            return surface;
+        }
+        let wobble = hash_pair(x, z, self.seed ^ 0x5B);
+        let bed = (SEA_LEVEL - RIVER_DEPTH) as f32 - wobble * 2.0;
+        let carved = surface as f32 + (bed - surface as f32) * f;
+        // Rounding down, not to nearest, keeps the waterline hugging the bank.
+        surface.min(carved as i32)
+    }
+
+    /// The structure this chunk rolled, if any, and where it stands.
+    ///
+    /// Rolled once per chunk on the chunk coordinates, so the decision does not
+    /// depend on where inside the chunk the anchor lands. Structures are built
+    /// entirely from the anchor outwards and are placed only on flat, dry
+    /// ground, which keeps them inside the chunk that grew them.
+    fn structure_here(&self, pos: ChunkPos) -> Option<(Structure, i32)> {
+        let roll = hash_pair(pos.x, pos.z, self.seed ^ 0xC1);
+        if roll >= RUIN_CHANCE.max(PYRAMID_CHANCE) {
+            return None;
+        }
+        // Anchor local coordinates are kept inside the decoration inset, so even
+        // the widest footprint stays inside the chunk.
+        let anchor_roll = hash_pair(pos.x, pos.z, self.seed ^ 0xC2);
+        let anchor = 3 + (anchor_roll * 10.0) as i32;
+        let wx = pos.block_origin().x + anchor;
+        let wz = pos.block_origin().z + anchor;
+        // The ground a structure would stand on is the post-river surface: an
+        // anchor on the bank of a channel must not float the building over the
+        // water, and corners must not straddle the channel either.
+        let ground = self.river_carved(wx, wz, self.surface_height(wx, wz));
+        if ground <= SEA_LEVEL + 1 || ground + 10 >= self.height.blocks() as i32 {
+            return None;
+        }
+        // Flat ground under the whole footprint, or the building floats over a
+        // slope on one corner.
+        let reach = 3;
+        for (dx, dz) in [(-reach, 0), (reach, 0), (0, -reach), (0, reach), (0, 0)] {
+            let corner_surface = self.surface_height(wx + dx, wz + dz);
+            let corner = self.river_carved(wx + dx, wz + dz, corner_surface);
+            if (corner - ground).abs() > 1 {
+                return None;
+            }
+        }
+        let structure = match self.biome_at(wx, wz) {
+            Biome::Desert if roll < PYRAMID_CHANCE => Structure::Pyramid,
+            Biome::Plains | Biome::Forest | Biome::Savanna | Biome::Taiga
+                if roll < RUIN_CHANCE =>
+            {
+                Structure::Ruins
+            }
+            _ => return None,
+        };
+        Some((structure, anchor))
+    }
+
+    /// Stamp the chunk's structure over whatever decoration grew there.
+    fn place_structure(&self, chunk: &mut Chunk, pos: ChunkPos) {
+        let Some((structure, anchor)) = self.structure_here(pos) else {
+            return;
+        };
+        let origin = pos.block_origin();
+        let wx = origin.x + anchor;
+        let wz = origin.z + anchor;
+        let ground = self.river_carved(wx, wz, self.surface_height(wx, wz));
+        match structure {
+            Structure::Pyramid => self.place_pyramid(chunk, wx, wz, ground),
+            Structure::Ruins => self.place_ruins(chunk, wx, wz, ground),
+        }
+    }
+
+    /// A stepped sandstone pyramid with a lit chamber inside.
+    fn place_pyramid(&self, chunk: &mut Chunk, wx: i32, wz: i32, surface: i32) {
+        let sandstone = self.blocks.sandstone.0;
+        let air = self.blocks.air.0;
+        // Half-width of each tier, base first: two rows per step shape.
+        let tiers: [i32; 7] = [3, 3, 2, 2, 1, 1, 0];
+        for (row, &half) in tiers.iter().enumerate() {
+            let y = surface + 1 + row as i32;
+            for dx in -half..=half {
+                for dz in -half..=half {
+                    chunk.set_block(BlockPos::new(wx + dx, y, wz + dz), sandstone);
+                }
+            }
+        }
+        // A burial chamber hollowed out of the base tier, lit by a single block.
+        for dy in 1..=2 {
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    chunk.set_block(BlockPos::new(wx + dx, surface + dy, wz + dz), air);
+                }
+            }
+        }
+        chunk.set_block(BlockPos::new(wx, surface + 2, wz), self.blocks.glowstone.0);
+        // And a doorway on the east face, so it can be entered.
+        for dy in 1..=2 {
+            for dx in 2..=3 {
+                chunk.set_block(BlockPos::new(wx + dx, surface + dy, wz), air);
+            }
+        }
+    }
+
+    /// The tumbledown walls of something that used to be a building.
+    fn place_ruins(&self, chunk: &mut Chunk, wx: i32, wz: i32, surface: i32) {
+        let half: i32 = 3;
+        for dx in -half..=half {
+            for dz in -half..=half {
+                let on_ring = dx.abs() == half || dz.abs() == half;
+                let px = wx + dx;
+                let pz = wz + dz;
+                let jitter = hash_pair(px, pz, self.seed ^ 0xC5);
+                if !on_ring {
+                    // A flagstone floor, more hole than floor after the ages.
+                    if jitter < 0.45 {
+                        chunk.set_block(
+                            BlockPos::new(px, surface, pz),
+                            self.blocks.stone_bricks.0,
+                        );
+                    }
+                    continue;
+                }
+                // Corners stood taller than the walls between them, and whole
+                // stretches of wall have fallen down outright.
+                let height = if dx.abs() == half && dz.abs() == half {
+                    (jitter * 5.0) as i32
+                } else {
+                    (jitter * 3.0) as i32
+                };
+                for dy in 0..height {
+                    let pick = hash_triple(px, surface + dy, pz, self.seed ^ 0xC6);
+                    let material = if pick < 0.35 {
+                        self.blocks.mossy_cobblestone
+                    } else if pick < 0.75 {
+                        self.blocks.cobblestone
+                    } else {
+                        self.blocks.stone_bricks
+                    };
+                    chunk.set_block(BlockPos::new(px, surface + 1 + dy, pz), material.0);
+                }
+            }
+        }
+        // One surviving lantern in the middle of the floor.
+        chunk.set_block(BlockPos::new(wx, surface + 1, wz), self.blocks.torch.0);
+    }
+
     /// Stone, ores and soil from bedrock up to the surface.
-    fn fill_column(&self, chunk: &mut Chunk, wx: i32, wz: i32, surface: i32, biome: Biome) {
+    fn fill_column(
+        &self,
+        chunk: &mut Chunk,
+        wx: i32,
+        wz: i32,
+        surface: i32,
+        biome: Biome,
+        river: bool,
+    ) {
         // How deep the loose material over the stone runs, so the boundary is
         // not a perfectly even shell around the world.
         let soil_depth = 3 + (fbm2(wx as f32 * 0.08, wz as f32 * 0.08, self.seed ^ 0x41, 2) * 2.5)
@@ -191,13 +396,27 @@ impl TerrainGenerator {
             let block = if y == 0 {
                 self.blocks.bedrock
             } else if y == surface {
-                self.surface_block(surface, biome)
+                if river {
+                    self.riverbed_block(surface)
+                } else {
+                    self.surface_block(surface, biome)
+                }
             } else if y > surface - soil_depth {
                 self.subsoil_block(wx, y, wz, surface, biome)
             } else {
                 self.deep_block(wx, y, wz, surface)
             };
             chunk.set_block(BlockPos::new(wx, y, wz), block.0);
+        }
+    }
+
+    /// What a river channel runs over. Shallows are sandy, deeper digs into
+    /// gravel, the same way the sea bed does.
+    fn riverbed_block(&self, surface: i32) -> BlockId {
+        if surface > SEA_LEVEL - 5 {
+            self.blocks.sand
+        } else {
+            self.blocks.gravel
         }
     }
 
@@ -621,6 +840,13 @@ enum Tree {
     Cactus,
 }
 
+/// The structures generation can build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Structure {
+    Pyramid,
+    Ruins,
+}
+
 fn hash_pair(x: i32, z: i32, seed: u64) -> f32 {
     let mut h = ((x as u32 as u64) << 32) | (z as u32 as u64);
     h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seed;
@@ -707,6 +933,11 @@ fn fbm2(x: f32, z: f32, seed: u64, octaves: u32) -> f32 {
         frequency_z *= 2.0;
     }
     sum / total
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 #[cfg(test)]
@@ -989,6 +1220,150 @@ mod tests {
                 assert!((1..=254).contains(&h), "h={h} at ({x},{z})");
             }
         }
+    }
+
+    #[test]
+    fn rivers_cut_through_land_and_hold_water() {
+        let registry = BlockRegistry::builtin();
+        let terrain = generator(4242);
+        let water = registry.by_name("water").unwrap().0;
+        let air = registry.by_name("air").unwrap().0;
+
+        // Walk the height field directly (far cheaper than generating chunks)
+        // until a river carves well into land away from the coast, then check
+        // that the channel actually filled with sea-level water.
+        let mut found = None;
+        'walk: for x in (-4000..4000).step_by(2) {
+            for z in (-4000..4000).step_by(2) {
+                let source = terrain.surface_height(x, z);
+                if source < SEA_LEVEL + 8 {
+                    continue;
+                }
+                let ground = terrain.river_carved(x, z, source);
+                // Banks on a hillside can shave a few blocks off without ever
+                // dipping below the waterline; only a real channel counts.
+                if ground < SEA_LEVEL - 1 && source - ground >= 4 {
+                    found = Some((x, z));
+                    break 'walk;
+                }
+            }
+        }
+        let Some((x, z)) = found else {
+            panic!("no river channel found in a 8000x8000 sweep");
+        };
+        let pos = ChunkPos::new(x >> 4, z >> 4);
+        let chunk = terrain.generate(pos);
+        assert_eq!(
+            chunk.get_block(BlockPos::new(x, SEA_LEVEL, z)),
+            water,
+            "the carved channel at ({x},{z}) must be water at sea level"
+        );
+        assert_eq!(
+            chunk.get_block(BlockPos::new(x, SEA_LEVEL + 1, z)),
+            air,
+            "and nothing above it: rivers do not spill over their banks"
+        );
+    }
+
+    #[test]
+    fn rivers_never_touch_the_high_ground() {
+        // The channel fades out below the mountain line, so no canyon is cut
+        // through a peak.
+        let terrain = generator(7);
+        for x in (-3000..3000).step_by(7) {
+            for z in (-3000..3000).step_by(7) {
+                let surface = terrain.surface_height(x, z);
+                if surface >= RIVER_MAX_SOURCE {
+                    assert_eq!(
+                        terrain.river_carved(x, z, surface),
+                        surface,
+                        "river carved high ground at ({x},{z})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn structures_appear_and_sit_on_the_ground() {
+        let registry = BlockRegistry::builtin();
+        let sandstone = registry.by_name("sandstone").unwrap().0;
+        let glowstone = registry.by_name("glowstone").unwrap().0;
+
+        // One seed does not promise both structures close to the origin, so a
+        // handful of seeds are tried before calling the feature missing.
+        for seed in [4242u64, 20260830, 99, 7, 123456789] {
+            let terrain = generator(seed);
+            let mut pyramid = None;
+            let mut ruins = None;
+            for cx in -96..=96 {
+                for cz in -96..=96 {
+                    let pos = ChunkPos::new(cx, cz);
+                    match terrain.structure_here(pos) {
+                        Some((Structure::Pyramid, anchor)) => {
+                            pyramid.get_or_insert((pos, anchor));
+                        }
+                        Some((Structure::Ruins, anchor)) => {
+                            ruins.get_or_insert((pos, anchor));
+                        }
+                        None => {}
+                    }
+                    if pyramid.is_some() && ruins.is_some() {
+                        break;
+                    }
+                }
+            }
+            let (Some((pyramid, py_anchor)), Some((ruins, ru_anchor))) = (pyramid, ruins) else {
+                continue;
+            };
+            // The anchor is a chunk-local coordinate and the footprints are 7
+            // wide, so anything outside 3..=12 would spill over the border.
+            assert!((3..=12).contains(&py_anchor) && (3..=12).contains(&ru_anchor));
+
+            let pos = pyramid;
+            let chunk = terrain.generate(pos);
+            let origin = pos.block_origin();
+            let wx = origin.x + py_anchor;
+            let wz = origin.z + py_anchor;
+            let base = terrain.river_carved(wx, wz, terrain.surface_height(wx, wz));
+            // The centre of the base row is the burial chamber door, so check a
+            // corner of the 7x7 tier instead.
+            assert_eq!(
+                chunk.get_block(BlockPos::new(wx + 3, base + 1, wz + 1)),
+                sandstone,
+                "the pyramid base tier starts on the ground"
+            );
+            assert_eq!(
+                chunk.get_block(BlockPos::new(wx, base + 2, wz)),
+                glowstone,
+                "and the burial chamber is lit"
+            );
+            let _ = ruins;
+            return;
+        }
+        panic!("no seed in the sweep produced both a pyramid and ruins");
+    }
+
+    #[test]
+    fn structure_generation_is_deterministic_per_seed() {
+        let a = generator(4242);
+        let b = generator(4242);
+        // Find a chunk with a structure and confirm both generators stamp the
+        // same blocks into it.
+        for cx in -64..=64 {
+            for cz in -64..=64 {
+                let pos = ChunkPos::new(cx, cz);
+                if a.structure_here(pos).is_some() {
+                    assert_eq!(
+                        a.generate(pos).blocks_flat(),
+                        b.generate(pos).blocks_flat(),
+                        "structure stamping must be deterministic"
+                    );
+                    return;
+                }
+            }
+        }
+        panic!("no structure found anywhere near the origin");
     }
 }
 
