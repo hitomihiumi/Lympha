@@ -148,6 +148,54 @@ impl Settings {
     }
 }
 
+/// Which tab of the inventory screen is open.
+///
+/// The block tabs mirror [`lympha_world::block::BlockCategory`]; `All` and
+/// `Mods` are views the category enum has no counterpart for, and `Backpack`
+/// swaps the palette out for the item grids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteTab {
+    Backpack,
+    All,
+    Nature,
+    Stone,
+    Wood,
+    Building,
+    Plants,
+    Light,
+    Mods,
+}
+
+impl PaletteTab {
+    /// The row of tabs as they are drawn, minus `Mods`, which only appears
+    /// when a mod has actually registered something.
+    pub const ROW: [PaletteTab; 8] = [
+        PaletteTab::Backpack,
+        PaletteTab::All,
+        PaletteTab::Nature,
+        PaletteTab::Stone,
+        PaletteTab::Wood,
+        PaletteTab::Building,
+        PaletteTab::Plants,
+        PaletteTab::Light,
+    ];
+
+    /// Localization key for the tab label.
+    pub fn loc_key(self) -> &'static str {
+        match self {
+            PaletteTab::Backpack => "ui.tab_backpack",
+            PaletteTab::All => "ui.tab_all",
+            PaletteTab::Nature => "ui.tab_nature",
+            PaletteTab::Stone => "ui.tab_stone",
+            PaletteTab::Wood => "ui.tab_wood",
+            PaletteTab::Building => "ui.tab_building",
+            PaletteTab::Plants => "ui.tab_plants",
+            PaletteTab::Light => "ui.tab_light",
+            PaletteTab::Mods => "ui.tab_mods",
+        }
+    }
+}
+
 /// Read-only numbers the interface shows but never changes.
 #[derive(Debug, Clone, Copy)]
 pub struct StatsSnapshot {
@@ -212,6 +260,10 @@ pub struct UiState {
     pub show_debug: bool,
     /// Search query of the block palette in the inventory.
     pub palette_query: String,
+    /// Open tab of the inventory screen. `None` until first opened; resolved
+    /// from the game mode, so survival lands on the backpack and creative on
+    /// the palette.
+    pub palette_tab: Option<PaletteTab>,
     /// Last tick rate sent to the server, so a slider drag does not spam it.
     pub sent_tick_rate: u32,
     /// The chat log and its input line.
@@ -249,6 +301,7 @@ impl UiState {
             theme: Theme::DARK,
             show_debug: false,
             palette_query: String::new(),
+            palette_tab: None,
             sent_tick_rate: tick_rate,
             chat: Chat::new(),
             pending_chat: None,
@@ -478,33 +531,69 @@ mod tests {
             Some(Screen::Inventory),
             None,
         ] {
-            state.stack = screen.into_iter().collect();
-            state.show_debug = true;
-            state.in_world = screen != Some(Screen::MainMenu);
-            state.chat.open = screen.is_none();
-            state.chat.say("a line in the log");
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::pos2(0.0, 0.0),
-                    egui::vec2(1280.0, 720.0),
-                )),
-                ..Default::default()
+            // The inventory draws once per tab, so a broken palette view cannot
+            // hide behind the default one.
+            let tabs: Vec<PaletteTab> = if screen == Some(Screen::Inventory) {
+                PaletteTab::ROW
+                    .into_iter()
+                    .chain([PaletteTab::Mods])
+                    .collect()
+            } else {
+                vec![PaletteTab::All]
             };
-            let mut output = ctx.run_ui(input, |ui| {
-                let cx = UiContext {
-                    loc: &loc,
-                    registry: &registry,
-                    icons: None,
-                    stats: &stats,
-                    to_server: &to_server,
-                };
-                draw(ui, &cx, &mut state, &mut settings);
-            });
-            assert!(!output.shapes.is_empty(), "{screen:?} produced no shapes");
-            // The font atlas arrives as a texture delta; a real client uploads it,
-            // and epaint panics if one is dropped unhandled.
-            output.textures_delta.clear();
+            for tab in tabs {
+                state.palette_tab = Some(tab);
+                draw_one_screen(
+                    &ctx,
+                    &registry,
+                    &loc,
+                    &to_server,
+                    &stats,
+                    &mut state,
+                    &mut settings,
+                    screen,
+                );
+            }
         }
+    }
+
+    /// Draws one screen through a headless egui context, asserting shapes came out.
+    fn draw_one_screen(
+        ctx: &egui::Context,
+        registry: &BlockRegistry,
+        loc: &Localization,
+        to_server: &crossbeam_channel::Sender<ClientMessage>,
+        stats: &StatsSnapshot,
+        state: &mut UiState,
+        settings: &mut Settings,
+        screen: Option<Screen>,
+    ) {
+        state.stack = screen.into_iter().collect();
+        state.show_debug = true;
+        state.in_world = screen != Some(Screen::MainMenu);
+        state.chat.open = screen.is_none();
+        state.chat.say("a line in the log");
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            let cx = UiContext {
+                loc,
+                registry,
+                icons: None,
+                stats,
+                to_server,
+            };
+            draw(ui, &cx, state, settings);
+        });
+        assert!(!output.shapes.is_empty(), "{screen:?} produced no shapes");
+        // The font atlas arrives as a texture delta; a real client uploads it,
+        // and epaint panics if one is dropped unhandled.
+        output.textures_delta.clear();
     }
 
     #[test]

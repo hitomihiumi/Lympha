@@ -8,11 +8,12 @@
 use egui::{Context, Ui};
 
 use lympha_core::worlds::GameMode;
+use lympha_world::block::{BlockCategory, BlockId, BlockRegistry};
 
 use super::chat::Source;
 use super::inventory::{BACKPACK_COLUMNS, BACKPACK_SLOTS, DragPayload, HOTBAR_SLOTS, SlotRef};
 use super::widgets::{self, Overlay, Slot};
-use super::{Screen, Settings, UiAction, UiContext, UiState};
+use super::{PaletteTab, Screen, Settings, UiAction, UiContext, UiState};
 
 /// Cell size in the inventory grids.
 const SLOT_SIZE: f32 = 46.0;
@@ -405,29 +406,75 @@ pub fn settings(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState, settings
 
 // ------------------------------------------------------------------ inventory
 
-/// Inventory: backpack, hotbar and the palette of every registered block.
+/// The tab a player starts on, from the rules of the world they are in.
 ///
-/// The palette is built from the live registry, so blocks added by Lua mods show
-/// up here without touching the client.
+/// Survival players mostly rearrange what they have mined; creative players
+/// mostly come here to browse for blocks.
+fn default_tab(game_mode: GameMode) -> PaletteTab {
+    match game_mode {
+        GameMode::Survival => PaletteTab::Backpack,
+        GameMode::Creative => PaletteTab::All,
+    }
+}
+
+/// Inventory: a tabbed screen over the block palette, the backpack and the
+/// hotbar.
+///
+/// The palette is built from the live registry, so blocks added by Lua mods
+/// show up here without touching the client: one that names a category lands
+/// on that tab, and anything else is collected under `Mods`.
 pub fn inventory(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState) {
     let theme = state.theme;
     let mut close = false;
+    let mut tab = state
+        .palette_tab
+        .unwrap_or_else(|| default_tab(state.game_mode));
+    let has_mods = (1..cx.registry.len() as u16).any(|block| cx.registry.is_mod_block(BlockId(block)));
 
     let response = Overlay::new("lympha-inventory")
         .width(9.0 * (SLOT_SIZE + 8.0) + 40.0)
         .show(ctx, &theme, |ui| {
             widgets::title(ui, &theme, cx.loc.t("menu.inventory"));
-
-            widgets::heading(ui, &theme, cx.loc.t("ui.backpack"));
-            for row in 0..(BACKPACK_SLOTS / BACKPACK_COLUMNS) {
-                ui.horizontal(|ui| {
-                    for column in 0..BACKPACK_COLUMNS {
-                        let index = row * BACKPACK_COLUMNS + column;
-                        slot_cell(ui, cx, state, SlotRef::Backpack(index), SLOT_SIZE, None);
+            ui.horizontal_wrapped(|ui| {
+                let tabs = PaletteTab::ROW
+                    .into_iter()
+                    .chain(has_mods.then_some(PaletteTab::Mods));
+                for candidate in tabs {
+                    let label = cx.loc.t(candidate.loc_key());
+                    if ui.selectable_label(tab == candidate, label).clicked() {
+                        tab = candidate;
                     }
+                }
+            });
+            ui.add_space(8.0);
+
+            if tab == PaletteTab::Backpack {
+                widgets::hint(ui, &theme, cx.loc.t("ui.palette_hint"));
+                for row in 0..(BACKPACK_SLOTS / BACKPACK_COLUMNS) {
+                    ui.horizontal(|ui| {
+                        for column in 0..BACKPACK_COLUMNS {
+                            let index = row * BACKPACK_COLUMNS + column;
+                            slot_cell(ui, cx, state, SlotRef::Backpack(index), SLOT_SIZE, None);
+                        }
+                    });
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(cx.loc.t("ui.search"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.palette_query)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(cx.loc.t("ui.search_hint")),
+                    );
                 });
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .max_height(236.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| palette(ui, cx, state, tab));
             }
 
+            ui.add_space(8.0);
             widgets::heading(ui, &theme, cx.loc.t("ui.hotbar"));
             ui.horizontal(|ui| {
                 for index in 0..HOTBAR_SLOTS {
@@ -442,29 +489,13 @@ pub fn inventory(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState) {
                 }
             });
 
-            widgets::heading(ui, &theme, cx.loc.t("ui.palette"));
-            widgets::hint(ui, &theme, cx.loc.t("ui.palette_hint"));
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(cx.loc.t("ui.search"));
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.palette_query)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(cx.loc.t("ui.search_hint")),
-                );
-            });
-            ui.add_space(4.0);
-            egui::ScrollArea::vertical()
-                .max_height(190.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| palette(ui, cx, state));
-
-            ui.add_space(12.0);
+            ui.add_space(10.0);
             ui.vertical_centered(|ui| {
                 close = widgets::menu_button(ui, cx.loc.t("menu.close"));
             });
         });
 
+    state.palette_tab = Some(tab);
     if close || response.dismissed {
         state.pop();
     }
@@ -524,19 +555,49 @@ fn slot_cell(
     }
 }
 
-/// Every registered block, filtered by the search query. Cells are drag sources only.
-fn palette(ui: &mut Ui, cx: &UiContext<'_>, state: &mut UiState) {
+/// Whether a block belongs on the given palette tab.
+///
+/// The category tabs partition the registry: every block shows up under
+/// exactly one of them, whatever registered it. `Mods` collects only the mod
+/// blocks that never named a category — the rest already live where they asked
+/// to. The hotbar tab and `All` are the two views that are not a partition.
+fn tab_shows(tab: PaletteTab, block: u16, registry: &BlockRegistry) -> bool {
+    let category = registry.def(BlockId(block)).category;
+    match tab {
+        PaletteTab::All => true,
+        PaletteTab::Mods => {
+            registry.is_mod_block(BlockId(block)) && category == BlockCategory::Misc
+        }
+        PaletteTab::Backpack => false,
+        PaletteTab::Nature => category == BlockCategory::Natural,
+        PaletteTab::Stone => category == BlockCategory::Stone,
+        PaletteTab::Wood => category == BlockCategory::Wood,
+        PaletteTab::Building => category == BlockCategory::Building,
+        PaletteTab::Plants => category == BlockCategory::Plants,
+        PaletteTab::Light => category == BlockCategory::Light,
+    }
+}
+
+/// Blocks for the current tab. Cells are drag sources only.
+///
+/// A non-empty query searches every tab at once: whoever is typing is looking
+/// for a block by name, not by where it was filed.
+fn palette(ui: &mut Ui, cx: &UiContext<'_>, state: &mut UiState, tab: PaletteTab) {
     let theme = state.theme;
     let query = state.palette_query.trim().to_lowercase();
+    let searching = !query.is_empty();
     ui.horizontal_wrapped(|ui| {
         // Block 0 is air: it is not an item and never appears in the palette.
         for block in 1..cx.registry.len() as u16 {
+            if !searching && !tab_shows(tab, block, cx.registry) {
+                continue;
+            }
             let raw = cx
                 .registry
                 .name_of(lympha_world::block::BlockId(block))
                 .to_string();
             let localized = cx.block_name(block);
-            if !query.is_empty()
+            if searching
                 && !raw.to_lowercase().contains(&query)
                 && !localized.to_lowercase().contains(&query)
             {
@@ -778,4 +839,77 @@ fn debug_panel(ctx: &Context, cx: &UiContext<'_>, state: &UiState) {
                 );
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_tab_follows_the_game_mode() {
+        assert_eq!(default_tab(GameMode::Survival), PaletteTab::Backpack);
+        assert_eq!(default_tab(GameMode::Creative), PaletteTab::All);
+    }
+
+    #[test]
+    fn category_tabs_partition_the_builtin_blocks() {
+        let registry = BlockRegistry::builtin();
+        let tabs = [
+            PaletteTab::Nature,
+            PaletteTab::Stone,
+            PaletteTab::Wood,
+            PaletteTab::Building,
+            PaletteTab::Plants,
+            PaletteTab::Light,
+        ];
+        for block in 1..registry.len() as u16 {
+            assert!(
+                tab_shows(PaletteTab::All, block, &registry),
+                "All shows everything"
+            );
+            assert!(
+                !tab_shows(PaletteTab::Mods, block, &registry),
+                "builtin block {} is not a mod block",
+                registry.name_of(BlockId(block))
+            );
+            let tabs_showing_it = tabs
+                .iter()
+                .filter(|tab| tab_shows(**tab, block, &registry))
+                .count();
+            assert_eq!(
+                tabs_showing_it, 1,
+                "block {} must land on exactly one category tab",
+                registry.name_of(BlockId(block))
+            );
+        }
+    }
+
+    #[test]
+    fn mod_blocks_land_where_they_ask_or_under_mods() {
+        use lympha_world::block::{BlockDef, FACE_COUNT};
+
+        let mut registry = BlockRegistry::builtin();
+        let named = registry
+            .register(
+                BlockDef::new(0, "mod_lamp", true, true, [0; FACE_COUNT])
+                    .with_category(BlockCategory::Light),
+            )
+            .unwrap();
+        let unnamed = registry
+            .register(BlockDef::new(0, "mod_widget", true, true, [0; FACE_COUNT]))
+            .unwrap();
+        assert!(
+            tab_shows(PaletteTab::Light, named.0, &registry),
+            "a mod block that names a category goes there"
+        );
+        assert!(
+            !tab_shows(PaletteTab::Mods, named.0, &registry),
+            "and does not double up under Mods"
+        );
+        assert!(
+            tab_shows(PaletteTab::Mods, unnamed.0, &registry),
+            "an unfiled mod block is collected under Mods"
+        );
+        assert!(!tab_shows(PaletteTab::Stone, unnamed.0, &registry));
+    }
 }

@@ -4,11 +4,13 @@
 
 lympha.log(lympha.mod_name .. " loading against engine " .. lympha.version)
 
--- The simplest block: one texture on every face.
+-- The simplest block: one texture on every face. `category` picks the
+-- inventory tab; anything unnamed (or unrecognised) lands under "Mods".
 lympha.register_block {
     name = "glow_brick",
     tile = "bricks",
     light = 1.0,
+    category = "light",
 }
 
 -- Faces can be named individually. Anything left out falls back to something
@@ -20,6 +22,7 @@ lympha.register_block {
         bottom = "log_top",
         side = "mossy_cobblestone",
     },
+    category = "stone",
 }
 
 -- Shaped blocks. "slab" and "cross" are shorthands; "boxes" is the general form

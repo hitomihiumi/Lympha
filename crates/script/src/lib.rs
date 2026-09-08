@@ -1,5 +1,6 @@
 use lympha_world::block::{
-    tile_by_name, BlockBox, BlockDef, BlockModel, RenderLayer, TileId, FACE_COUNT, TILE_NAMES,
+    tile_by_name, BlockBox, BlockCategory, BlockDef, BlockModel, RenderLayer, TileId, FACE_COUNT,
+    TILE_NAMES,
 };
 use lympha_world::BlockPos;
 use mlua::{HookTriggers, Lua, LuaOptions, StdLib};
@@ -40,6 +41,7 @@ pub struct LuaBlockDef {
     pub solid: bool,
     pub opaque: bool,
     pub emissive: f32,
+    pub category: BlockCategory,
 }
 
 impl LuaBlockDef {
@@ -48,6 +50,7 @@ impl LuaBlockDef {
             .with_model(self.model)
             .with_render_layer(self.render_layer)
             .with_emissive(self.emissive)
+            .with_category(self.category)
     }
 }
 
@@ -523,6 +526,23 @@ impl ScriptHost {
                             .or_else(|_| def.get::<f32>("emissive"))
                             .unwrap_or(0.0)
                             .clamp(0.0, 1.0);
+                        // Which inventory tab the block is listed under. An
+                        // unrecognised name falls back to Misc rather than
+                        // failing the registration.
+                        let category = match def.get::<String>("category") {
+                            Ok(cat_name) => match BlockCategory::from_mod_name(&cat_name) {
+                                Some(category) => category,
+                                None => {
+                                    tracing::warn!(
+                                        category = %cat_name,
+                                        block = %name,
+                                        "unknown category, listing block under misc"
+                                    );
+                                    BlockCategory::Misc
+                                }
+                            },
+                            Err(_) => BlockCategory::Misc,
+                        };
                         // A blended block must not also be opaque, or the
                         // mesher would cull away the faces meant to show through
                         // it.
@@ -539,6 +559,7 @@ impl ScriptHost {
                                 solid,
                                 opaque,
                                 emissive,
+                                category,
                             });
                         let mut callbacks = Vec::new();
                         for callback in ["on_break", "on_place"] {
@@ -949,6 +970,29 @@ mod tests {
                 pos: BlockPos::new(1, 2, 1),
                 block_name: "glass".into()
             }]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_block_can_pick_its_inventory_category() {
+        let dir = temp_mod_dir("category");
+        write_mod(
+            &dir,
+            r#"
+            lympha.register_block { name = "mod_lamp", tile = "glowstone", category = "light" }
+            lympha.register_block { name = "mod_thing", tile = "stone", category = "nonsense" }
+        "#,
+        );
+        let host = ScriptHost::new(&dir, 8 * 1024 * 1024).unwrap();
+        let defs = host.block_definitions();
+        let lamp = defs.iter().find(|def| def.name == "mod_lamp").unwrap();
+        assert_eq!(lamp.category, BlockCategory::Light);
+        let thing = defs.iter().find(|def| def.name == "mod_thing").unwrap();
+        assert_eq!(
+            thing.category,
+            BlockCategory::Misc,
+            "an unknown category falls back rather than failing"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

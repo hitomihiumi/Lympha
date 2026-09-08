@@ -191,6 +191,48 @@ pub enum RenderLayer {
     Transparent,
 }
 
+/// Which inventory tab a block belongs to.
+///
+/// Purely presentational: the client groups the block palette by it, and a mod
+/// can steer where its blocks land. Builtin blocks all name one explicitly, so
+/// [`BlockCategory::Misc`] is reserved for mod blocks that never said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BlockCategory {
+    /// Ground materials: soil, sand, water, ice.
+    Natural,
+    /// Stone, its worked variants and the ores.
+    Stone,
+    /// Logs and planks.
+    Wood,
+    /// Things built *from* materials: slabs, stairs, glass.
+    Building,
+    /// Growing things: leaves, plants, flowers.
+    Plants,
+    /// Blocks whose job is to shine.
+    Light,
+    #[default]
+    Misc,
+}
+
+impl BlockCategory {
+    /// The name a mod uses in `register_block{ category = "..." }`.
+    pub const MOD_NAMES: [(&'static str, BlockCategory); 6] = [
+        ("natural", BlockCategory::Natural),
+        ("stone", BlockCategory::Stone),
+        ("wood", BlockCategory::Wood),
+        ("building", BlockCategory::Building),
+        ("plants", BlockCategory::Plants),
+        ("light", BlockCategory::Light),
+    ];
+
+    pub fn from_mod_name(name: &str) -> Option<Self> {
+        Self::MOD_NAMES
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, category)| *category)
+    }
+}
+
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -209,6 +251,8 @@ pub struct BlockDef {
     pub model: BlockModel,
     pub render_layer: RenderLayer,
     pub emissive: f32,
+    /// Inventory tab the block is listed under.
+    pub category: BlockCategory,
 }
 
 impl BlockDef {
@@ -257,6 +301,7 @@ impl BlockDef {
             model: BlockModel::Cube,
             render_layer: RenderLayer::Opaque,
             emissive: 0.0,
+            category: BlockCategory::default(),
         }
     }
 
@@ -272,6 +317,11 @@ impl BlockDef {
 
     pub fn with_emissive(mut self, emissive: f32) -> Self {
         self.emissive = emissive.clamp(0.0, 1.0);
+        self
+    }
+
+    pub fn with_category(mut self, category: BlockCategory) -> Self {
+        self.category = category;
         self
     }
 
@@ -293,11 +343,66 @@ impl BlockDef {
 pub struct BlockRegistry {
     defs: Vec<BlockDef>,
     by_name: std::collections::HashMap<String, BlockId>,
+    /// How many of the defs are builtin rather than added by `register`.
+    builtin_len: usize,
 }
+
+/// The inventory tab of every builtin block, by registry name.
+const BUILTIN_CATEGORIES: [(&str, BlockCategory); 43] = [
+    // ground ------------------------------------------------------------
+    ("dirt", BlockCategory::Natural),
+    ("grass", BlockCategory::Natural),
+    ("sand", BlockCategory::Natural),
+    ("snow", BlockCategory::Natural),
+    ("gravel", BlockCategory::Natural),
+    ("clay", BlockCategory::Natural),
+    ("sandstone", BlockCategory::Natural),
+    ("ice", BlockCategory::Natural),
+    ("water", BlockCategory::Natural),
+    // stone ---------------------------------------------------------------
+    ("stone", BlockCategory::Stone),
+    ("bedrock", BlockCategory::Stone),
+    ("cobblestone", BlockCategory::Stone),
+    ("mossy_cobblestone", BlockCategory::Stone),
+    ("stone_bricks", BlockCategory::Stone),
+    ("bricks", BlockCategory::Stone),
+    ("granite", BlockCategory::Stone),
+    ("basalt", BlockCategory::Stone),
+    ("obsidian", BlockCategory::Stone),
+    ("coal_ore", BlockCategory::Stone),
+    ("iron_ore", BlockCategory::Stone),
+    ("gold_ore", BlockCategory::Stone),
+    // wood ----------------------------------------------------------------
+    ("log", BlockCategory::Wood),
+    ("birch_log", BlockCategory::Wood),
+    ("spruce_log", BlockCategory::Wood),
+    ("planks", BlockCategory::Wood),
+    // built ---------------------------------------------------------------
+    ("slab_stone", BlockCategory::Building),
+    ("slab_wood", BlockCategory::Building),
+    ("stairs_stone", BlockCategory::Building),
+    ("stairs_wood", BlockCategory::Building),
+    ("fence_wood", BlockCategory::Building),
+    ("glass", BlockCategory::Building),
+    // plants --------------------------------------------------------------
+    ("leaves", BlockCategory::Plants),
+    ("birch_leaves", BlockCategory::Plants),
+    ("spruce_leaves", BlockCategory::Plants),
+    ("cactus", BlockCategory::Plants),
+    ("tall_grass", BlockCategory::Plants),
+    ("dead_bush", BlockCategory::Plants),
+    ("flower_red", BlockCategory::Plants),
+    ("flower_yellow", BlockCategory::Plants),
+    ("mushroom_red", BlockCategory::Plants),
+    ("mushroom_brown", BlockCategory::Plants),
+    // light ---------------------------------------------------------------
+    ("glowstone", BlockCategory::Light),
+    ("torch", BlockCategory::Light),
+];
 
 impl BlockRegistry {
     pub fn builtin() -> Self {
-        let defs = vec![
+        let mut defs = vec![
             BlockDef::new(0, "air", false, false, [0; FACE_COUNT]),
             BlockDef::uniform(1, "stone", TILE_STONE),
             BlockDef::uniform(2, "dirt", TILE_DIRT),
@@ -353,6 +458,7 @@ impl BlockRegistry {
                 model: BlockModel::Cube,
                 render_layer: RenderLayer::Opaque,
                 emissive: 0.0,
+                category: BlockCategory::default(),
             },
             BlockDef::new(12, "leaves", false, true, [TILE_LEAVES; FACE_COUNT]),
             BlockDef::new(13, "glowstone", true, true, [TILE_GLOWSTONE; FACE_COUNT])
@@ -466,11 +572,25 @@ impl BlockRegistry {
             BlockDef::new(43, "mushroom_brown", false, false, [TILE_MUSHROOM_BROWN; FACE_COUNT])
                 .with_model(BlockModel::Cross(TILE_MUSHROOM_BROWN)),
         ];
+        // Categories ride in one table rather than on every constructor line,
+        // so the palette grouping can be read (and audited) in one place.
+        for def in &mut defs {
+            if let Some((_, category)) =
+                BUILTIN_CATEGORIES.iter().find(|(name, _)| *name == def.name)
+            {
+                def.category = *category;
+            }
+        }
+        let builtin_len = defs.len();
         let mut by_name = std::collections::HashMap::new();
         for def in &defs {
             by_name.insert(def.name.clone(), def.id);
         }
-        Self { defs, by_name }
+        Self {
+            defs,
+            by_name,
+            builtin_len,
+        }
     }
 
     pub fn register(&mut self, def: BlockDef) -> Result<BlockId, RegistryError> {
@@ -485,6 +605,16 @@ impl BlockRegistry {
 
     pub fn by_name(&self, name: &str) -> Option<BlockId> {
         self.by_name.get(name).copied()
+    }
+
+    /// How many blocks are builtin; ids from here on belong to mods.
+    pub fn builtin_count(&self) -> usize {
+        self.builtin_len
+    }
+
+    /// Whether a block was added by a mod rather than shipped with the engine.
+    pub fn is_mod_block(&self, id: BlockId) -> bool {
+        id.0 as usize >= self.builtin_len
     }
 
     pub fn name_of(&self, id: BlockId) -> &str {
@@ -626,5 +756,39 @@ mod tests {
         assert_eq!(tile_by_name("stone"), Some(TILE_STONE));
         assert_eq!(tile_by_name("grass_side"), Some(TILE_GRASS_SIDE));
         assert!(tile_by_name("unknown").is_none());
+    }
+
+    #[test]
+    fn every_builtin_block_has_a_named_category() {
+        let registry = BlockRegistry::builtin();
+        for def in registry.defs.iter().skip(1) {
+            assert_ne!(
+                def.category,
+                BlockCategory::Misc,
+                "builtin block `{}` never picked a category",
+                def.name
+            );
+        }
+        assert_eq!(
+            BUILTIN_CATEGORIES.len(),
+            registry.builtin_count() - 1,
+            "the category table must cover every non-air builtin exactly"
+        );
+        // A mod block takes the next id and, with no category of its own,
+        // falls into Misc.
+        let registry = {
+            let mut registry = BlockRegistry::builtin();
+            registry
+                .register(BlockDef::new(0, "mod_block", true, true, [0; FACE_COUNT]))
+                .unwrap();
+            registry
+        };
+        assert!(registry.is_mod_block(BlockId(registry.builtin_count() as u16)));
+        assert_eq!(
+            registry.def(registry.by_name("mod_block").unwrap()).category,
+            BlockCategory::Misc
+        );
+        assert_eq!(BlockCategory::from_mod_name("light"), Some(BlockCategory::Light));
+        assert_eq!(BlockCategory::from_mod_name("nonsense"), None);
     }
 }
