@@ -3,3 +3,5 @@
 /saves
 *.log
 .idea/
+tmp_*.py
+tmp_*.rs
