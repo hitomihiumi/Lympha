@@ -226,6 +226,7 @@ pub fn grid_slot_size(ctx: &egui::Context, base: f32, columns: usize) -> f32 {
 pub struct Slot<'a> {
     size: f32,
     selected: bool,
+    hovered: bool,
     icon: Option<egui::Image<'a>>,
     count: Option<u16>,
     hotkey: Option<usize>,
@@ -236,6 +237,7 @@ impl<'a> Slot<'a> {
         Self {
             size,
             selected: false,
+            hovered: false,
             icon: None,
             count: None,
             hotkey: None,
@@ -245,6 +247,17 @@ impl<'a> Slot<'a> {
     /// Highlight as selected.
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+
+    /// Highlight as hovered, decided by the caller.
+    ///
+    /// The cell's own response cannot be trusted for this: inside a drag
+    /// source, the outer drag interaction steals the hover from the inner
+    /// widget, so the caller passes what it knows (one frame of latency is
+    /// invisible on a highlight).
+    pub fn hovered(mut self, hovered: bool) -> Self {
+        self.hovered = hovered;
         self
     }
 
@@ -273,16 +286,17 @@ impl<'a> Slot<'a> {
             return response;
         }
 
+        let hovered = response.hovered() || self.hovered;
         let fill = if self.selected {
             theme.accent.gamma_multiply(0.3)
-        } else if response.hovered() {
+        } else if hovered {
             theme.slot_hover
         } else {
             theme.slot
         };
         let stroke = if self.selected {
             Stroke::new(2.0, theme.accent)
-        } else if response.hovered() {
+        } else if hovered {
             // A visible hover ring: the fill shift alone is too subtle over a
             // dark panel, and this is what tells "this cell is listening".
             Stroke::new(1.5, theme.text.gamma_multiply(0.65))

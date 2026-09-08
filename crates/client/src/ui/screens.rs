@@ -556,6 +556,10 @@ pub fn inventory(ctx: &Context, cx: &UiContext<'_>, state: &mut UiState) {
 /// One inventory cell: a drop target that is also a drag source.
 ///
 /// Left click on a hotbar cell selects it, right click empties the cell.
+///
+/// Hover state and the tooltip both ride the drag source's union response:
+/// its own drag interaction shadows the inner widget's response, which would
+/// otherwise never report a hover — and never show a tooltip.
 fn slot_cell(
     ui: &mut Ui,
     cx: &UiContext<'_>,
@@ -572,11 +576,20 @@ fn slot_cell(
         cx.icons
             .and_then(|icons| icons.block(cx.registry, stack.block))
     });
+    let drag_id = egui::Id::new(("lympha-slot", slot));
+    // The hover of the previous pass: the outer drag interaction takes this
+    // pass's hover away from the inner cell, so a fresh read is always false.
+    let was_hovered = ui
+        .ctx()
+        .read_response(drag_id)
+        .is_some_and(|response| response.hovered());
 
     let (inner, dropped) = ui.dnd_drop_zone::<DragPayload, _>(egui::Frame::NONE, |ui| {
-        let drag_id = egui::Id::new(("lympha-slot", slot));
         ui.dnd_drag_source(drag_id, DragPayload::Slot(slot), |ui| {
-            let mut cell = Slot::new(size).selected(selected).icon(icon);
+            let mut cell = Slot::new(size)
+                .selected(selected)
+                .hovered(was_hovered)
+                .icon(icon);
             if let Some(stack) = stack {
                 cell = cell.count(stack.count);
             }
@@ -593,7 +606,7 @@ fn slot_cell(
         return;
     }
 
-    let response = inner.inner;
+    let response = inner.response;
     if response.clicked() {
         if let SlotRef::Hotbar(index) = slot {
             state.inventory.select(index);
@@ -668,12 +681,21 @@ fn palette(
                 let localized = cx.block_name(*block);
                 let icon = cx.icons.and_then(|icons| icons.block(cx.registry, *block));
                 let drag_id = egui::Id::new(("lympha-palette", *block));
-                let response = ui
+                let was_hovered = ui
+                    .ctx()
+                    .read_response(drag_id)
+                    .is_some_and(|response| response.hovered());
+                let cell = ui
                     .dnd_drag_source(drag_id, DragPayload::Block(*block), |ui| {
-                        Slot::new(slot_size).icon(icon).show(ui, &theme)
+                        Slot::new(slot_size)
+                            .icon(icon)
+                            .hovered(was_hovered)
+                            .show(ui, &theme)
                     })
-                    .inner;
-                response.on_hover_text(localized);
+                    .response;
+                // The union response is the only one that reports the hover:
+                // the drag interaction takes it from the inner widget.
+                cell.on_hover_text(localized);
             }
         });
     }
