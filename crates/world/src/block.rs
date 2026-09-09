@@ -253,6 +253,9 @@ pub struct BlockDef {
     pub emissive: f32,
     /// Inventory tab the block is listed under.
     pub category: BlockCategory,
+    /// A flowing liquid: the mesher lowers its surface by the state level
+    /// (plan B1) and the terrain generator floods with it.
+    pub fluid: bool,
 }
 
 impl BlockDef {
@@ -302,6 +305,7 @@ impl BlockDef {
             render_layer: RenderLayer::Opaque,
             emissive: 0.0,
             category: BlockCategory::default(),
+            fluid: false,
         }
     }
 
@@ -322,6 +326,11 @@ impl BlockDef {
 
     pub fn with_category(mut self, category: BlockCategory) -> Self {
         self.category = category;
+        self
+    }
+
+    pub fn with_fluid(mut self, fluid: bool) -> Self {
+        self.fluid = fluid;
         self
     }
 
@@ -417,7 +426,8 @@ impl BlockRegistry {
                 false,
                 [TILE_WATER; FACE_COUNT],
             )
-            .with_render_layer(RenderLayer::Transparent),
+            .with_render_layer(RenderLayer::Transparent)
+            .with_fluid(true),
             BlockDef::new(8, "slab_stone", false, true, [TILE_STONE; FACE_COUNT]).with_model(
                 BlockModel::Boxes(vec![BlockModel::box_with_all_tiles(
                     BlockBox::new([0.0, 0.0, 0.0], [1.0, 0.5, 1.0]),
@@ -459,6 +469,7 @@ impl BlockRegistry {
                 render_layer: RenderLayer::Opaque,
                 emissive: 0.0,
                 category: BlockCategory::default(),
+                fluid: false,
             },
             BlockDef::new(12, "leaves", false, true, [TILE_LEAVES; FACE_COUNT]),
             BlockDef::new(13, "glowstone", true, true, [TILE_GLOWSTONE; FACE_COUNT])
@@ -629,6 +640,13 @@ impl BlockRegistry {
     #[inline]
     pub fn is_opaque(&self, id: BlockId) -> bool {
         self.defs[id.0 as usize].opaque
+    }
+
+    /// Whether this block is a flowing liquid whose surface sits below the
+    /// top of its cell.
+    #[inline]
+    pub fn is_fluid(&self, id: BlockId) -> bool {
+        self.defs[id.0 as usize].fluid
     }
 
     /// Shadow opacity of every registered block, indexed by id.

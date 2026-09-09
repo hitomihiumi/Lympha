@@ -180,6 +180,21 @@ impl Neighborhood {
         }
     }
 
+    /// The stored cell (packed id<<4|state) at `pos`, `0` outside the snapshot.
+    #[inline]
+    fn cell_at(&self, pos: BlockPos) -> u16 {
+        match self
+            .slot(pos.chunk())
+            .and_then(|slot| self.columns[slot].as_ref())
+        {
+            Some(chunk) => chunk.get_cell(pos),
+            None => 0,
+        }
+    }
+
+    /// Padded neighbourhood snapshot in the stored (packed id<<4|state)
+    /// layout: the mesher reads levels for fluid surfaces out of the same
+    /// array it reads ids from.
     pub fn build_padded(&self, pos: SectionPos) -> PaddedBlocks {
         let origin = pos.block_origin();
         let mut padded: PaddedBlocks = Box::new([0u16; PADDED_SIZE]);
@@ -187,7 +202,7 @@ impl Neighborhood {
             for z in -1..=16i32 {
                 for x in -1..=16i32 {
                     padded[lympha_mesh::padded_index(x, y, z)] =
-                        self.block_at(BlockPos::new(origin.x + x, origin.y + y, origin.z + z));
+                        self.cell_at(BlockPos::new(origin.x + x, origin.y + y, origin.z + z));
                 }
             }
         }

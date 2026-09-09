@@ -1,3 +1,4 @@
+use lympha_world::chunk::cell_id;
 use lympha_world::block::{
     BlockBox, BlockId, BlockModel, BlockRegistry, FACE_COUNT, Face, RenderLayer,
 };
@@ -284,7 +285,8 @@ pub fn mesh_section(
     for y in 0..SECTION_SIZE {
         for z in 0..SECTION_SIZE {
             for x in 0..SECTION_SIZE {
-                let block = BlockId(blocks[padded_index(x, y, z)]);
+                // Padded cells are packed id<<4|state; the mesher works on ids.
+                let block = BlockId(cell_id(blocks[padded_index(x, y, z)]));
                 if block.is_air() {
                     continue;
                 }
@@ -293,12 +295,29 @@ pub fn mesh_section(
                     BlockModel::Cube => {
                         for face in Face::ALL {
                             let normal = face.normal();
-                            let neighbor = BlockId(
+                            let neighbor = BlockId(cell_id(
                                 blocks[padded_index(x + normal[0], y + normal[1], z + normal[2])],
-                            );
+                            ));
                             if neighbor == block || registry.is_opaque(neighbor) {
                                 continue;
                             }
+                            // A fluid surface sits below the top of its cell:
+                            // the level comes from the state bits (plan B1).
+                            // Under another fluid the column runs full height.
+                            let top = if registry.is_fluid(block) {
+                                let above = BlockId(cell_id(
+                                    blocks[padded_index(x, y + 1, z)],
+                                ));
+                                if above == block {
+                                    1.0
+                                } else {
+                                    fluid_surface(world_state(
+                                        blocks[padded_index(x, y, z)],
+                                    ))
+                                }
+                            } else {
+                                1.0
+                            };
                             emit_cube_face(
                                 &mut mesh,
                                 origin,
@@ -311,6 +330,7 @@ pub fn mesh_section(
                                 block,
                                 face,
                                 def.render_layer == RenderLayer::Transparent,
+                                top,
                             );
                         }
                     }
@@ -321,10 +341,10 @@ pub fn mesh_section(
                                     continue;
                                 };
                                 let normal = face.normal();
-                                let neighbor = BlockId(
+                                let neighbor = BlockId(cell_id(
                                     blocks
                                         [padded_index(x + normal[0], y + normal[1], z + normal[2])],
-                                );
+                                ));
                                 let (flush, full_span) = face_flush_info(element, face);
                                 let culled = (flush && full_span && neighbor == block)
                                     || (flush && full_span && registry.is_opaque(neighbor));
@@ -411,6 +431,7 @@ fn emit_cube_face(
     block: BlockId,
     face: Face,
     transparent: bool,
+    top: f32,
 ) {
     let tile = registry.texture(block, face);
     emit_face_generic(
@@ -427,8 +448,26 @@ fn emit_cube_face(
         tile,
         transparent,
         true,
-        |corner, axis| CORNERS[face as usize][corner][axis],
+        |corner, axis| {
+            if axis == 1 && CORNERS[face as usize][corner][1] > 0.5 {
+                top
+            } else {
+                CORNERS[face as usize][corner][axis]
+            }
+        },
     );
+}
+
+/// Surface height of a fluid cell: a full-looking source sits just below the
+/// block top (so its surface reads as a surface), and every step weaker dips
+/// the level by another ninth.
+fn fluid_surface(state: u8) -> f32 {
+    (1.0 - (state as f32 + 1.0) / 9.0).max(0.125)
+}
+
+/// The state bits of a stored cell.
+fn world_state(cell: u16) -> u8 {
+    (cell & 0xf) as u8
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -509,19 +548,19 @@ fn emit_face_generic(
             d1[t1] = corner_offset_i[t1] as i32 * 2 - 1;
             let mut d2 = [0i32; 3];
             d2[t2] = corner_offset_i[t2] as i32 * 2 - 1;
-            let side1 = registry.is_opaque(BlockId(
+            let side1 = registry.is_opaque(BlockId(cell_id(
                 blocks[padded_index(base_x + d1[0], base_y + d1[1], base_z + d1[2])],
-            ));
-            let side2 = registry.is_opaque(BlockId(
+            )));
+            let side2 = registry.is_opaque(BlockId(cell_id(
                 blocks[padded_index(base_x + d2[0], base_y + d2[1], base_z + d2[2])],
-            ));
-            let corner_solid = registry.is_opaque(BlockId(
+            )));
+            let corner_solid = registry.is_opaque(BlockId(cell_id(
                 blocks[padded_index(
                     base_x + d1[0] + d2[0],
                     base_y + d1[1] + d2[1],
                     base_z + d1[2] + d2[2],
                 )],
-            ));
+            )));
             ao[corner] = if side1 && side2 {
                 0
             } else {
@@ -652,6 +691,7 @@ fn emit_cross(
 mod tests {
     use super::*;
     use lympha_world::block::{BlockRegistry, RenderLayer};
+    use lympha_world::chunk::pack_cell;
 
     const WATER: u16 = 7;
     const SLAB: u16 = 8;
@@ -662,10 +702,21 @@ mod tests {
         BlockRegistry::builtin()
     }
 
+    /// Blocks at positions, all at state zero.
     fn padded_with(blocks: &[(i32, i32, i32, u16)]) -> PaddedBlocks {
+        padded_with_cells(
+            &blocks
+                .iter()
+                .map(|&(x, y, z, b)| (x, y, z, pack_cell(b, 0)))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Raw packed cells, for tests that exercise state levels.
+    fn padded_with_cells(cells: &[(i32, i32, i32, u16)]) -> PaddedBlocks {
         let mut padded: PaddedBlocks = Box::new([0u16; PADDED_SIZE]);
-        for &(x, y, z, block) in blocks {
-            padded[padded_index(x, y, z)] = block;
+        for &(x, y, z, cell) in cells {
+            padded[padded_index(x, y, z)] = cell;
         }
         padded
     }
@@ -854,6 +905,96 @@ mod tests {
         assert_eq!(
             registry().def(BlockId(SLAB)).render_layer,
             RenderLayer::Opaque
+        );
+    }
+
+    #[test]
+    fn water_sits_below_the_top_of_its_cell_by_level() {
+        // A lone source: its surface reads just under the block top.
+        let source = mesh_section(
+            BlockPos::new(0, 0, 0),
+            &padded_with(&[(8, 8, 8, WATER)]),
+            &registry(),
+            &open_sky(),
+        );
+        let top_vertices: Vec<_> = source
+            .transparent
+            .vertices
+            .iter()
+            .filter(|v| v.normal() == 2)
+            .collect();
+        assert!(!top_vertices.is_empty(), "a source has a top face");
+        let source_height = fluid_surface(0);
+        for v in &top_vertices {
+            assert!(
+                (v.position[1] - (8.0 + source_height)).abs() < 1e-5,
+                "source surface at 8+{source_height}, got {}",
+                v.position[1]
+            );
+        }
+
+        // A weaker flow dips visibly lower.
+        let flow = mesh_section(
+            BlockPos::new(0, 0, 0),
+            &padded_with_cells(&[(8, 8, 8, pack_cell(WATER, 3))]),
+            &registry(),
+            &open_sky(),
+        );
+        let flow_top: Vec<_> = flow
+            .transparent
+            .vertices
+            .iter()
+            .filter(|v| v.normal() == 2)
+            .collect();
+        let flow_height = fluid_surface(3);
+        for v in &flow_top {
+            assert!((v.position[1] - (8.0 + flow_height)).abs() < 1e-5);
+        }
+        assert!(flow_height < source_height);
+    }
+
+    #[test]
+    fn side_faces_of_a_partial_cell_reach_only_to_the_surface() {
+        let mesh = mesh_section(
+            BlockPos::new(0, 0, 0),
+            &padded_with_cells(&[(8, 8, 8, pack_cell(WATER, 5))]),
+            &registry(),
+            &open_sky(),
+        );
+        let surface = fluid_surface(5);
+        // Every transparent vertex tops out at the surface: no corner of the
+        // side faces climbs back up to the full cell.
+        for v in &mesh.transparent.vertices {
+            assert!(
+                v.position[1] <= 8.0 + surface + 1e-5,
+                "vertex at {} pokes above the surface",
+                v.position[1]
+            );
+        }
+    }
+
+    #[test]
+    fn stacked_water_runs_full_height_between_levels() {
+        // Water over water: the lower cell's surface is swallowed by the
+        // column above, so no horizontal seam is meshed.
+        let cells = [
+            (8, 8, 8, pack_cell(WATER, 0)),
+            (8, 9, 8, pack_cell(WATER, 3)),
+        ];
+        let mesh = mesh_section(
+            BlockPos::new(0, 0, 0),
+            &padded_with_cells(&cells),
+            &registry(),
+            &open_sky(),
+        );
+        let has_horizontal_seam = mesh
+            .transparent
+            .vertices
+            .iter()
+            .any(|v| v.normal() == 2 && (v.position[1] - 9.0).abs() < 1e-5);
+        assert!(
+            !has_horizontal_seam,
+            "no top face at y=9 between stacked water"
         );
     }
 }

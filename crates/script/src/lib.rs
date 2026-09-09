@@ -42,6 +42,7 @@ pub struct LuaBlockDef {
     pub opaque: bool,
     pub emissive: f32,
     pub category: BlockCategory,
+    pub fluid: bool,
 }
 
 impl LuaBlockDef {
@@ -51,6 +52,7 @@ impl LuaBlockDef {
             .with_render_layer(self.render_layer)
             .with_emissive(self.emissive)
             .with_category(self.category)
+            .with_fluid(self.fluid)
     }
 }
 
@@ -529,6 +531,7 @@ impl ScriptHost {
                         // Which inventory tab the block is listed under. An
                         // unrecognised name falls back to Misc rather than
                         // failing the registration.
+                        let fluid: bool = def.get("fluid").unwrap_or(false);
                         let category = match def.get::<String>("category") {
                             Ok(cat_name) => match BlockCategory::from_mod_name(&cat_name) {
                                 Some(category) => category,
@@ -560,6 +563,7 @@ impl ScriptHost {
                                 opaque,
                                 emissive,
                                 category,
+                                fluid,
                             });
                         let mut callbacks = Vec::new();
                         for callback in ["on_break", "on_place"] {
