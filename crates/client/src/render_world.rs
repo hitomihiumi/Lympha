@@ -130,7 +130,9 @@ fn scan_emitters(pos: ChunkPos, chunk: &Chunk, registry: &BlockRegistry) -> Vec<
         for ly in 0..16usize {
             for lz in 0..16usize {
                 for lx in 0..16usize {
-                    let Some(level) = emitter_level(registry, section.get(lx, ly, lz)) else {
+                    let cell = section.get(lx, ly, lz);
+                    let Some(level) = emitter_level(registry, lympha_world::chunk::cell_id(cell))
+                    else {
                         continue;
                     };
                     found.push((
@@ -660,13 +662,13 @@ impl RenderWorld {
                 }
                 for z in 0..side {
                     for x in 0..side {
-                        let block = blocks[(ly << 8) | (z << 4) | x];
-                        if block == 0 {
+                        let cell = blocks[(ly << 8) | (z << 4) | x];
+                        if cell == 0 {
                             continue;
                         }
                         let opacity = self
                             .shadow_opacity
-                            .get(block as usize)
+                            .get(lympha_world::chunk::cell_id(cell) as usize)
                             .copied()
                             .unwrap_or(255);
                         packed[y + height * (x + side * z)] = opacity;
@@ -937,7 +939,9 @@ mod tests {
         for y in 0..4 {
             for z in 0..16usize {
                 for x in 0..16usize {
-                    column[y * 4096 + z * 256 + x] = blocks.stone;
+                    // The flat format stores packed cells.
+                    column[y * 4096 + z * 256 + x] =
+                        lympha_world::chunk::pack_cell(blocks.stone, 0);
                 }
             }
         }

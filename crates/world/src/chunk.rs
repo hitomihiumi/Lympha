@@ -2,6 +2,29 @@ use crate::block::BlockId;
 use crate::{BlockPos, ChunkPos, SECTION_SIZE, SECTION_VOLUME, WorldHeight};
 use std::collections::HashMap;
 
+/// A stored block cell: `id << 4 | state`, 12 bits of id and 4 of state.
+///
+/// The state carries whatever a block kind needs per instance - the water
+/// level is what put it there (plan A4/B1). Plain `set_block` writes state 0,
+/// which is why every pre-existing block keeps working unchanged.
+#[inline]
+pub fn pack_cell(id: u16, state: u8) -> u16 {
+    debug_assert!(state < 16, "state {state} does not fit in 4 bits");
+    (id << 4) | u16::from(state & 0xf)
+}
+
+/// The block id of a stored cell.
+#[inline]
+pub fn cell_id(cell: u16) -> u16 {
+    cell >> 4
+}
+
+/// The per-instance state of a stored cell.
+#[inline]
+pub fn cell_state(cell: u16) -> u8 {
+    (cell & 0xf) as u8
+}
+
 #[derive(Clone)]
 pub struct Section {
     blocks: Box<[u16; SECTION_VOLUME]>,
@@ -22,15 +45,15 @@ impl Section {
     }
 
     #[inline]
-    pub fn set(&mut self, x: usize, y: usize, z: usize, block: u16) {
+    pub fn set(&mut self, x: usize, y: usize, z: usize, cell: u16) {
         let index = (y << 8) | (z << 4) | x;
         let old = self.blocks[index];
-        if old == 0 && block != 0 {
+        if old == 0 && cell != 0 {
             self.non_air += 1;
-        } else if old != 0 && block == 0 {
+        } else if old != 0 && cell == 0 {
             self.non_air -= 1;
         }
-        self.blocks[index] = block;
+        self.blocks[index] = cell;
     }
 
     #[inline]
@@ -57,8 +80,8 @@ impl Chunk {
                 continue;
             }
             for ly in (0..SECTION_SIZE as usize).rev() {
-                let block = section.blocks[(ly << 8) | (lz << 4) | lx];
-                if block != 0 && is_opaque(BlockId(block)) {
+                let cell = section.blocks[(ly << 8) | (lz << 4) | lx];
+                if cell != 0 && is_opaque(BlockId(cell_id(cell))) {
                     return (sy * SECTION_SIZE as usize + ly) as i32;
                 }
             }
@@ -72,7 +95,18 @@ impl Chunk {
         }
     }
 
+    /// The block id at `pos`; `0` is air. Per-instance state is not included.
     pub fn get_block(&self, pos: BlockPos) -> u16 {
+        cell_id(self.get_cell(pos))
+    }
+
+    /// The per-instance state at `pos`.
+    pub fn get_state(&self, pos: BlockPos) -> u8 {
+        cell_state(self.get_cell(pos))
+    }
+
+    /// The stored cell at `pos`: packed id and state.
+    pub fn get_cell(&self, pos: BlockPos) -> u16 {
         if pos.y < 0 || pos.y as usize >= self.sections.len() * SECTION_SIZE as usize {
             return 0;
         }
@@ -82,16 +116,29 @@ impl Chunk {
         self.sections[section_y].get(local_x, pos.y as usize & 15, local_z)
     }
 
+    /// Place `block` with default state, replacing whatever was there.
     pub fn set_block(&mut self, pos: BlockPos, block: u16) {
+        self.set_block_state(pos, block, 0);
+    }
+
+    /// Place `block` with an explicit per-instance state.
+    pub fn set_block_state(&mut self, pos: BlockPos, block: u16, state: u8) {
         if pos.y < 0 || pos.y as usize >= self.sections.len() * SECTION_SIZE as usize {
             return;
         }
         let local_x = pos.x.rem_euclid(SECTION_SIZE) as usize;
         let local_z = pos.z.rem_euclid(SECTION_SIZE) as usize;
         let section_y = (pos.y / SECTION_SIZE) as usize;
-        self.sections[section_y].set(local_x, pos.y as usize & 15, local_z, block);
+        self.sections[section_y].set(
+            local_x,
+            pos.y as usize & 15,
+            local_z,
+            pack_cell(block, state),
+        );
     }
 
+    /// Every stored cell, packed, section by section. This is the save and
+    /// network format.
     pub fn blocks_flat(&self) -> Vec<u16> {
         let mut flat = Vec::with_capacity(self.sections.len() * SECTION_VOLUME);
         for section in &self.sections {
@@ -105,9 +152,9 @@ impl Chunk {
             return None;
         }
         let mut chunk = Self::filled_air(section_count);
-        for (index, &block) in data.iter().enumerate() {
-            if block != 0 {
-                chunk.sections[index / SECTION_VOLUME].blocks[index % SECTION_VOLUME] = block;
+        for (index, &cell) in data.iter().enumerate() {
+            if cell != 0 {
+                chunk.sections[index / SECTION_VOLUME].blocks[index % SECTION_VOLUME] = cell;
                 chunk.sections[index / SECTION_VOLUME].non_air += 1;
             }
         }
@@ -169,6 +216,16 @@ impl World {
         }
     }
 
+    pub fn get_state(&self, pos: BlockPos) -> u8 {
+        if pos.y < 0 || pos.y >= self.height().blocks() as i32 {
+            return 0;
+        }
+        match self.chunks.get(&pos.chunk()) {
+            Some(chunk) => chunk.get_state(pos),
+            None => 0,
+        }
+    }
+
     pub fn set_block(&mut self, pos: BlockPos, block: u16) {
         if pos.y < 0 || pos.y >= self.height().blocks() as i32 {
             return;
@@ -184,11 +241,37 @@ impl World {
             }
         }
     }
+
+    pub fn set_block_state(&mut self, pos: BlockPos, block: u16, state: u8) {
+        if pos.y < 0 || pos.y >= self.height().blocks() as i32 {
+            return;
+        }
+        let pos_chunk = pos.chunk();
+        if let Some(chunk) = self.chunks.get_mut(&pos_chunk) {
+            if let Some(unique) = std::sync::Arc::get_mut(chunk) {
+                unique.set_block_state(pos, block, state);
+            } else {
+                let mut clone = (**chunk).clone();
+                clone.set_block_state(pos, block, state);
+                *chunk = std::sync::Arc::new(clone);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cell_packing_roundtrips_id_and_state() {
+        let cell = pack_cell(7, 5);
+        assert_eq!(cell_id(cell), 7);
+        assert_eq!(cell_state(cell), 5);
+        assert_eq!(cell_id(pack_cell(44, 15)), 44);
+        assert_eq!(cell_state(pack_cell(44, 15)), 15);
+        assert_eq!(pack_cell(0, 0), 0, "air stays the zero cell");
+    }
 
     #[test]
     fn section_set_tracks_emptiness() {
@@ -198,6 +281,34 @@ mod tests {
         assert!(!section.is_empty());
         section.set(0, 0, 0, 0);
         assert!(section.is_empty());
+        // A stateful block is as non-air as any other.
+        section.set(1, 2, 3, pack_cell(7, 3));
+        assert!(!section.is_empty());
+    }
+
+    #[test]
+    fn states_survive_a_roundtrip_through_the_block_api() {
+        let mut chunk = Chunk::filled_air(2);
+        chunk.set_block_state(BlockPos::new(1, 20, 2), 7, 5);
+        chunk.set_block(BlockPos::new(3, 21, 4), 9);
+        assert_eq!(chunk.get_block(BlockPos::new(1, 20, 2)), 7);
+        assert_eq!(chunk.get_state(BlockPos::new(1, 20, 2)), 5);
+        assert_eq!(chunk.get_block(BlockPos::new(3, 21, 4)), 9);
+        assert_eq!(chunk.get_state(BlockPos::new(3, 21, 4)), 0);
+
+        // The flat format is the save/network format: states ride along.
+        let flat = chunk.blocks_flat();
+        let restored = Chunk::from_flat(2, &flat).unwrap();
+        assert_eq!(restored.get_block(BlockPos::new(1, 20, 2)), 7);
+        assert_eq!(restored.get_state(BlockPos::new(1, 20, 2)), 5);
+    }
+
+    #[test]
+    fn plain_set_resets_the_state() {
+        let mut chunk = Chunk::filled_air(1);
+        chunk.set_block_state(BlockPos::new(0, 5, 0), 7, 6);
+        chunk.set_block(BlockPos::new(0, 5, 0), 7);
+        assert_eq!(chunk.get_state(BlockPos::new(0, 5, 0)), 0);
     }
 
     #[test]
@@ -224,6 +335,9 @@ mod tests {
         assert_eq!(chunk.top_opaque_y(3, 5, |_| true), 47);
         // Transparent blocks do not cast a skylight shadow.
         assert_eq!(chunk.top_opaque_y(3, 5, |id| id.0 != 1), -1);
+        // A stateful cell still resolves to its block id.
+        chunk.set_block_state(BlockPos::new(4, 50, 5), 7, 2);
+        assert_eq!(chunk.top_opaque_y(4, 5, |id| id.0 == 7), 50);
         assert_eq!(chunk.top_opaque_y(0, 0, |_| true), -1);
     }
 

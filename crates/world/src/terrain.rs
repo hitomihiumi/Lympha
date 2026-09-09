@@ -968,7 +968,7 @@ mod tests {
                 let chunk = terrain.generate(pos);
                 for sy in 0..6 {
                     for index in 0..4096 {
-                        if chunk.sections[sy].blocks()[index] == stone {
+                        if crate::chunk::cell_id(chunk.sections[sy].blocks()[index]) == stone {
                             let y = (sy * 16) + (index >> 8);
                             let z = (index >> 4) & 15;
                             let x = index & 15;
@@ -1009,7 +1009,7 @@ mod tests {
                 let chunk = terrain.generate(pos);
                 for sy in 2..12 {
                     for index in 0..4096 {
-                        if chunk.sections[sy].blocks()[index] == log {
+                        if crate::chunk::cell_id(chunk.sections[sy].blocks()[index]) == log {
                             found = true;
                             break 'search;
                         }

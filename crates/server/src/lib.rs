@@ -4,6 +4,7 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use lympha_core::config::EngineConfig;
 use lympha_core::worlds::{DEFAULT_PLAYER_HEALTH, PlayerState, WorldMeta, WorldStore};
+use fluid::FluidSim;
 use lympha_protocol::{ClientMessage, ServerMessage};
 use lympha_script::ScriptHost;
 use lympha_world::block::{BlockId, BlockRegistry};
@@ -18,7 +19,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const SAVE_MAGIC: &[u8; 4] = b"LYCH";
-const SAVE_VERSION: u32 = 1;
+/// v1 stored bare block ids; v2 stores `id << 4 | state` cells (A4). The
+/// migration on load is a shift: old ids are all state-zero cells.
+const SAVE_VERSION: u32 = 2;
 const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(30);
 const MODS_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 const SCRIPT_COMMAND_DEPTH: u32 = 4;
@@ -41,6 +44,8 @@ struct OpenWorld {
     dirty: HashSet<ChunkPos>,
     /// Seconds into the current day. Persisted as a fraction.
     day_secs: f32,
+    /// Flowing-water simulation state.
+    fluid: FluidSim,
 }
 
 pub struct Server {
@@ -154,6 +159,7 @@ impl Server {
             generator,
             requested: HashSet::new(),
             dirty: HashSet::new(),
+            fluid: FluidSim::new(),
             day_secs,
         });
         self.worlds.touch(slug);
@@ -272,6 +278,7 @@ impl Server {
             if !self.running {
                 break;
             }
+            self.fluid_tick();
             // Mods keep ticking between worlds so timers and hot reload survive
             // a trip back to the menu; only world simulation pauses.
             self.host.on_tick(self.tick);
@@ -421,6 +428,9 @@ impl Server {
         }
         open.world.set_block(pos, block);
         open.dirty.insert(chunk_pos);
+        // Water reads its neighbourhood: an edit next to the sea lets it in,
+        // an edit walling the sea off lets the spill drain.
+        open.fluid.schedule_neighbours(pos);
         let old_name = self.registry.name_of(BlockId(old)).to_string();
         let new_name = self.registry.name_of(BlockId(block)).to_string();
         tracing::info!(x = pos.x, y = pos.y, z = pos.z, block = %new_name, "block updated");
@@ -435,6 +445,31 @@ impl Server {
             return;
         }
         self.drain_script_commands(depth - 1);
+    }
+
+    /// One step of the flowing-water simulation, with client notification.
+    fn fluid_tick(&mut self) {
+        let Some(open) = &mut self.open else {
+            return;
+        };
+        let water_id = self.registry.by_name("water").map_or(u16::MAX, |id| id.0);
+        let changes = open.fluid.tick(&mut open.world, water_id);
+        if changes.is_empty() {
+            return;
+        }
+        for (pos, block, _state) in changes {
+            open.dirty.insert(pos.chunk());
+            // BlockUpdate carries the bare id: the client's copy stores
+            // state-zero cells, and it does not render levels yet anyway.
+            if self
+                .to_client
+                .send(ServerMessage::BlockUpdate { pos, block })
+                .is_err()
+            {
+                self.running = false;
+                return;
+            }
+        }
     }
 
     fn drain_script_commands(&mut self, depth: u32) {
@@ -537,7 +572,7 @@ fn load_column(
         return None;
     }
     let version = u32::from_le_bytes(raw[4..8].try_into().ok()?);
-    if version != SAVE_VERSION {
+    if version > SAVE_VERSION {
         return None;
     }
     let len = u32::from_le_bytes(raw[8..12].try_into().ok()?) as usize;
@@ -546,10 +581,14 @@ fn load_column(
     }
     let mut blocks = Vec::with_capacity(len);
     for value in raw[12..].chunks_exact(2) {
-        blocks.push(u16::from_le_bytes([value[0], value[1]]));
+        let word = u16::from_le_bytes([value[0], value[1]]);
+        // v1 cells are bare ids: shift them into the packed layout, state 0.
+        blocks.push(if version == 1 { word << 4 } else { word });
     }
     Chunk::from_flat(section_count, &blocks)
 }
+
+pub mod fluid;
 
 #[cfg(windows)]
 mod windows_timer {
@@ -580,6 +619,50 @@ mod tests {
     use lympha_core::worlds::GameMode;
     use lympha_protocol::ServerMessage as Msg;
     use std::path::Path;
+
+    #[test]
+    fn v1_saves_load_with_every_block_at_state_zero() {
+        let dir = std::env::temp_dir().join(format!("lympha_v1_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pos = ChunkPos::new(2, -3);
+        let section_count = 4;
+        let len = section_count * 4096;
+        let mut raw = Vec::with_capacity(12 + len * 2);
+        raw.extend_from_slice(SAVE_MAGIC);
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&(len as u32).to_le_bytes());
+        for i in 0..len {
+            raw.extend_from_slice(&(if i == 777 { 7u16 } else { 0u16 }).to_le_bytes());
+        }
+        let file = std::fs::File::create(column_file(&dir, pos)).unwrap();
+        let mut encoder = GzEncoder::new(file, Compression::default());
+        std::io::Write::write_all(&mut encoder, &raw).unwrap();
+        encoder.finish().unwrap();
+
+        let chunk = load_column(&dir, pos, section_count).expect("v1 save loads");
+        let water = BlockPos::new(
+            pos.block_origin().x + 777 % 16,
+            777 / 256,
+            pos.block_origin().z + (777 / 16) % 16,
+        );
+        assert_eq!(chunk.get_block(water), 7);
+        assert_eq!(chunk.get_state(water), 0, "v1 ids are state-zero cells");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saves_roundtrip_through_v2_with_states() {
+        let dir = std::env::temp_dir().join(format!("lympha_v2_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pos = ChunkPos::new(1, 1);
+        let mut chunk = lympha_world::chunk::Chunk::filled_air(2);
+        chunk.set_block_state(BlockPos::new(5, 30, 5), 7, 3);
+        save_column(&dir, pos, &chunk).unwrap();
+        let loaded = load_column(&dir, pos, 2).expect("v2 save loads");
+        assert_eq!(loaded.get_block(BlockPos::new(5, 30, 5)), 7);
+        assert_eq!(loaded.get_state(BlockPos::new(5, 30, 5)), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn test_config(saves_root: &str) -> EngineConfig {
         EngineConfig {
@@ -749,7 +832,12 @@ mod tests {
         harness.wait_for("reloaded column", |m| match m {
             Msg::ChunkData { blocks, .. } => {
                 let index = (70 / 16) * 4096 + (70 % 16) * 256 + 5 * 16 + 5;
-                assert_eq!(blocks[index], 4, "the edit survived a restart");
+                let cell = blocks[index];
+                assert_eq!(
+                    (lympha_world::chunk::cell_id(cell), lympha_world::chunk::cell_state(cell)),
+                    (4, 0),
+                    "the edit survived a restart"
+                );
                 Some(())
             }
             _ => None,
