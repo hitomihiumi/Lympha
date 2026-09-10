@@ -295,16 +295,21 @@ pub fn mesh_section(
                     BlockModel::Cube => {
                         for face in Face::ALL {
                             let normal = face.normal();
-                            let neighbor = BlockId(cell_id(
-                                blocks[padded_index(x + normal[0], y + normal[1], z + normal[2])],
-                            ));
-                            if neighbor == block || registry.is_opaque(neighbor) {
+                            let n_pos = (
+                                x + normal[0],
+                                y + normal[1],
+                                z + normal[2],
+                            );
+                            let n_index = padded_index(n_pos.0, n_pos.1, n_pos.2);
+                            let neighbor = BlockId(cell_id(blocks[n_index]));
+                            if registry.is_opaque(neighbor) {
                                 continue;
                             }
                             // A fluid surface sits below the top of its cell:
                             // the level comes from the state bits (plan B1).
                             // Under another fluid the column runs full height.
-                            let top = if registry.is_fluid(block) {
+                            let fluid = registry.is_fluid(block);
+                            let top = if fluid {
                                 let above = BlockId(cell_id(
                                     blocks[padded_index(x, y + 1, z)],
                                 ));
@@ -318,6 +323,30 @@ pub fn mesh_section(
                             } else {
                                 1.0
                             };
+                            let horizontal = face != Face::PosY && face != Face::NegY;
+                            // Same block: hide the shared wall, except a fluid
+                            // seam against a lower neighbour level gets a
+                            // filler strip so the two surfaces meet seamlessly.
+                            let mut bottom = 0.0;
+                            if neighbor == block {
+                                if !fluid || !horizontal {
+                                    continue;
+                                }
+                                let neighbor_above = BlockId(cell_id(blocks[padded_index(
+                                    n_pos.0,
+                                    n_pos.1 + 1,
+                                    n_pos.2,
+                                )]));
+                                let neighbor_top = if neighbor_above == block {
+                                    1.0
+                                } else {
+                                    fluid_surface(world_state(blocks[n_index]))
+                                };
+                                if neighbor_top >= top - 1e-4 {
+                                    continue;
+                                }
+                                bottom = neighbor_top;
+                            }
                             emit_cube_face(
                                 &mut mesh,
                                 origin,
@@ -331,6 +360,7 @@ pub fn mesh_section(
                                 face,
                                 def.render_layer == RenderLayer::Transparent,
                                 top,
+                                bottom,
                             );
                         }
                     }
@@ -432,6 +462,7 @@ fn emit_cube_face(
     face: Face,
     transparent: bool,
     top: f32,
+    bottom: f32,
 ) {
     let tile = registry.texture(block, face);
     emit_face_generic(
@@ -449,8 +480,12 @@ fn emit_cube_face(
         transparent,
         true,
         |corner, axis| {
-            if axis == 1 && CORNERS[face as usize][corner][1] > 0.5 {
-                top
+            if axis == 1 {
+                if CORNERS[face as usize][corner][1] > 0.5 {
+                    top
+                } else {
+                    bottom
+                }
             } else {
                 CORNERS[face as usize][corner][axis]
             }
@@ -971,6 +1006,42 @@ mod tests {
                 v.position[1]
             );
         }
+    }
+
+    #[test]
+    fn neighbouring_levels_connect_without_a_gap() {
+        // Water at level 1 (higher surface) beside water at level 3: the
+        // higher cell fills the seam down to the lower surface.
+        let cells = [
+            (8, 8, 8, pack_cell(WATER, 1)),
+            (9, 8, 8, pack_cell(WATER, 3)),
+        ];
+        let mesh = mesh_section(
+            BlockPos::new(0, 0, 0),
+            &padded_with_cells(&cells),
+            &registry(),
+            &open_sky(),
+        );
+        let (h1, h3) = (fluid_surface(1), fluid_surface(3));
+        // The seam plane sits at x=9; only the higher cell draws it.
+        let seam: Vec<_> = mesh
+            .transparent
+            .vertices
+            .iter()
+            .filter(|v| v.normal() == 0 && (v.position[0] - 9.0).abs() < 1e-5)
+            .collect();
+        assert_eq!(seam.len(), 4, "one filler quad on the seam plane");
+        for v in &seam {
+            assert!(
+                v.position[1] >= 8.0 + h3 - 1e-5 && v.position[1] <= 8.0 + h1 + 1e-5,
+                "filler spans the two surfaces, got {}",
+                v.position[1]
+            );
+        }
+        let tops = seam.iter().map(|v| v.position[1]).fold(f32::MIN, f32::max);
+        let bottoms = seam.iter().map(|v| v.position[1]).fold(f32::MAX, f32::min);
+        assert!((tops - (8.0 + h1)).abs() < 1e-5, "reaches the higher surface");
+        assert!((bottoms - (8.0 + h3)).abs() < 1e-5, "down to the lower one");
     }
 
     #[test]
