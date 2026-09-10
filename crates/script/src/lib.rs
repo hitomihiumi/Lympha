@@ -10,6 +10,8 @@ use std::time::SystemTime;
 use thiserror::Error;
 
 const INSTRUCTION_BUDGET: u32 = 10_000_000;
+/// Box budget for imported glTF models, mirroring the importer's cap.
+const MAX_MODEL_BOXES: usize = lympha_world::gltf_import::MAX_BOXES;
 const DEFAULT_MOD_MEMORY: u64 = 16 * 1024 * 1024;
 /// How many times a mod may throw before it is switched off.
 ///
@@ -120,6 +122,7 @@ fn resolve_model(
     def: &mlua::Table,
     tiles: &[TileId; FACE_COUNT],
     block: &str,
+    mod_dir: &Path,
 ) -> Result<BlockModel, mlua::Error> {
     let kind: String = def.get("model").unwrap_or_else(|_| "cube".into());
     match kind.as_str() {
@@ -160,6 +163,36 @@ fn resolve_model(
                 )));
             }
             Ok(BlockModel::Boxes(boxes))
+        }
+        // An arbitrary glTF/GLB mesh, voxelised into boxes (plan C1). The
+        // path is relative to the mod's own folder.
+        "gltf" => {
+            let path: String = def.get("path").map_err(|_| {
+                mlua::Error::RuntimeError(format!(
+                    "block `{block}` uses model = \"gltf\" but has no path"
+                ))
+            })?;
+            let file = mod_dir.join(&path);
+            let data = std::fs::read(&file).map_err(|error| {
+                mlua::Error::RuntimeError(format!(
+                    "block `{block}` cannot read {}: {error}",
+                    file.display()
+                ))
+            })?;
+            if data.len() > 8 * 1024 * 1024 {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "block `{block}` model {} is larger than 8 MB",
+                    file.display()
+                )));
+            }
+            let resolution = def.get::<u32>("gltf_resolution").unwrap_or(8).clamp(2, 16);
+            let tile = tiles[0];
+            lympha_world::gltf_import::voxelize(&data, resolution, tile, MAX_MODEL_BOXES)
+                .map_err(|error| {
+                    mlua::Error::RuntimeError(format!(
+                        "block `{block}` model {path}: {error}"
+                    ))
+                })
         }
         other => Err(mlua::Error::RuntimeError(format!(
             "block `{block}` has unknown model `{other}`; \
@@ -496,6 +529,7 @@ impl ScriptHost {
         {
             let shared_defs = Arc::clone(shared_defs);
             let block_events = block_events.clone();
+            let mod_dir = self.mods_dir.clone();
             let register_block = lua
                 .create_function(
                     move |lua, def: mlua::Table| -> Result<(), mlua::Error> {
@@ -504,7 +538,7 @@ impl ScriptHost {
                             return Err(mlua::Error::RuntimeError("block name is empty".into()));
                         }
                         let textures = resolve_tiles(&def, &name);
-                        let model = resolve_model(&def, &textures, &name)?;
+                        let model = resolve_model(&def, &textures, &name, &mod_dir)?;
                         let solid: bool = def.get("solid").unwrap_or(true);
                         // A shaped block cannot be opaque: the mesher would hide
                         // the faces of its neighbours behind a hole.
@@ -974,6 +1008,95 @@ mod tests {
                 pos: BlockPos::new(1, 2, 1),
                 block_name: "glass".into()
             }]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_gltf_model_next_to_the_mod_voxelises_into_boxes() {
+        use lympha_world::block::BlockModel;
+
+        let dir = temp_mod_dir("gltf");
+        // A unit-cube GLB, the same one the importer tests build.
+        let positions: [f32; 24] = [
+            0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0,
+            0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0,
+        ];
+        let indices: [u16; 36] = [
+            0, 2, 1, 0, 3, 2, 1, 2, 6, 1, 6, 5, 4, 5, 6, 4, 6, 7, 4, 7, 3, 4, 3, 0, 3, 7, 6,
+            3, 6, 2, 4, 0, 1, 4, 1, 5,
+        ];
+        let mut bin = Vec::new();
+        for v in positions {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in indices {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],
+            "nodes":[{{"mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}}],
+            "accessors":[
+            {{"bufferView":0,"componentType":5126,"count":8,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}},
+            {{"bufferView":1,"componentType":5123,"count":36,"type":"SCALAR"}}],
+            "bufferViews":[
+            {{"buffer":0,"byteOffset":0,"byteLength":96}},
+            {{"buffer":0,"byteOffset":96,"byteLength":72}}],
+            "buffers":[{{"byteLength":168}}]}}"#
+        );
+        let json_len = json.len().next_multiple_of(4);
+        let bin_len = bin.len().next_multiple_of(4);
+        let total = 12 + 8 + json_len + 8 + bin_len;
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_len as u32).to_le_bytes());
+        glb.extend_from_slice(b"JSON");
+        glb.extend_from_slice(json.as_bytes());
+        glb.resize(12 + 8 + json_len, b' ');
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"BIN ");
+        let before = glb.len();
+        glb.extend_from_slice(&bin);
+        glb.resize(before + bin_len, 0);
+        std::fs::write(dir.join("crate.glb"), &glb).unwrap();
+
+        write_mod(
+            &dir,
+            r#"
+            lympha.register_block {
+                name = "imported_crate",
+                tile = "planks",
+                model = "gltf",
+                path = "crate.glb",
+            }
+        "#,
+        );
+        let host = ScriptHost::new(&dir, 16 * 1024 * 1024).unwrap();
+        let defs = host.block_definitions();
+        let def = defs
+            .iter()
+            .find(|def| def.name == "imported_crate")
+            .expect("the imported block registers");
+        let BlockModel::Boxes(boxes) = &def.model else {
+            panic!("the glTF model became boxes");
+        };
+        assert!(!boxes.is_empty(), "the voxeliser produced geometry");
+
+        // A missing file is a Lua error the host reports, not a panic.
+        write_mod(
+            &dir,
+            r#"
+            lympha.register_block {
+                name = "broken", tile = "stone", model = "gltf", path = "nope.glb",
+            }
+        "#,
+        );
+        let host = ScriptHost::new(&dir, 16 * 1024 * 1024).unwrap();
+        assert!(
+            host.block_definitions().iter().all(|def| def.name != "broken"),
+            "the failed import is skipped"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

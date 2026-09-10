@@ -1,5 +1,6 @@
 pub mod block;
 pub mod chunk;
+pub mod gltf_import;
 pub mod daylight;
 pub mod terrain;
 

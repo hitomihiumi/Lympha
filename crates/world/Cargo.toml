@@ -6,4 +6,5 @@ rust-version.workspace = true
 
 [dependencies]
 glam.workspace = true
+gltf.workspace = true
 thiserror.workspace = true
