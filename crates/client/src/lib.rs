@@ -417,9 +417,9 @@ impl Client {
                     self.render_world.set_column(pos, blocks);
                     self.render_world.rt_on_column_loaded(pos);
                 }
-                ServerMessage::BlockUpdate { pos, block } => {
-                    tracing::info!(x = pos.x, y = pos.y, z = pos.z, block, "block update applied");
-                    self.render_world.set_block(pos, block);
+                ServerMessage::BlockUpdate { pos, block, state } => {
+                    tracing::info!(x = pos.x, y = pos.y, z = pos.z, block, state, "block update applied");
+                    self.render_world.set_block_state(pos, block, state);
                     if let Some(renderer) = &mut self.renderer {
                         let opacity = self.render_world.shadow_opacity_at(pos);
                         renderer.write_voxels([pos.x, pos.y, pos.z], [1, 1, 1], &[opacity]);

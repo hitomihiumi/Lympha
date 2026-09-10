@@ -438,7 +438,7 @@ impl Server {
         self.host.on_block_changed(pos, &old_name, &new_name);
         if self
             .to_client
-            .send(ServerMessage::BlockUpdate { pos, block })
+            .send(ServerMessage::BlockUpdate { pos, block, state: 0 })
             .is_err()
         {
             self.running = false;
@@ -457,13 +457,13 @@ impl Server {
         if changes.is_empty() {
             return;
         }
-        for (pos, block, _state) in changes {
+        for (pos, block, state) in changes {
             open.dirty.insert(pos.chunk());
-            // BlockUpdate carries the bare id: the client's copy stores
-            // state-zero cells, and it does not render levels yet anyway.
+            // The level rides along: without it the client would draw every
+            // flow as a full source cell.
             if self
                 .to_client
-                .send(ServerMessage::BlockUpdate { pos, block })
+                .send(ServerMessage::BlockUpdate { pos, block, state })
                 .is_err()
             {
                 self.running = false;
@@ -619,6 +619,47 @@ mod tests {
     use lympha_core::worlds::GameMode;
     use lympha_protocol::ServerMessage as Msg;
     use std::path::Path;
+
+    #[test]
+    fn flowing_water_announces_its_level() {
+        let root = temp_root("fluid-level");
+        let mut harness = Harness::start(&root);
+        let world = {
+            let store = WorldStore::new(&root);
+            store
+                .create("Levels", 42, GameMode::Creative)
+                .expect("create world")
+        };
+        harness.send(ClientMessage::OpenWorld {
+            slug: world.slug.clone(),
+        });
+        harness.wait_for("world ready", |m| matches!(m, Msg::WorldReady { .. }).then_some(()));
+        harness.send(ClientMessage::RequestChunk {
+            pos: ChunkPos::new(0, 0),
+        });
+        harness.wait_for("column", |m| matches!(m, Msg::ChunkData { .. }).then_some(()));
+
+        // Drop a source in the air; the cell under it must receive level 1,
+        // and the update must say so instead of a bare id.
+        harness.send(ClientMessage::SetBlock {
+            pos: BlockPos::new(8, 80, 8),
+            block: 7,
+        });
+        // wait_for panics on timeout, so reaching this line means a flowing
+        // update carrying its level arrived.
+        let level = harness.wait_for("flow update", |m| match m {
+            Msg::BlockUpdate { pos, block, state } => {
+                if *block == 7 && *state >= 1 && pos.y < 80 {
+                    Some(*state)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        });
+        assert_eq!(level, 1, "the first flow under a source is level 1");
+        harness.stop();
+    }
 
     #[test]
     fn v1_saves_load_with_every_block_at_state_zero() {
@@ -791,7 +832,7 @@ mod tests {
             block: 4,
         });
         harness.wait_for("block update", |m| match m {
-            Msg::BlockUpdate { pos, block } if *pos == target && *block == 4 => Some(()),
+            Msg::BlockUpdate { pos, block, .. } if *pos == target && *block == 4 => Some(()),
             _ => None,
         });
         harness.send(ClientMessage::PlayerMoved {

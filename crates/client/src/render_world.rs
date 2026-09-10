@@ -382,8 +382,19 @@ impl RenderWorld {
     }
 
     pub fn set_block(&mut self, pos: BlockPos, block: u16) {
+        self.set_block_state(pos, block, 0);
+    }
+
+    /// The stored state at `pos` (fluid levels), for tests and HUD queries.
+    pub fn state_at(&self, pos: BlockPos) -> u8 {
+        self.world.get_state(pos)
+    }
+
+    /// Place a block with an explicit fluid level (plan B1): the client's
+    /// copy mirrors the server's states so surfaces render at their levels.
+    pub fn set_block_state(&mut self, pos: BlockPos, block: u16, state: u8) {
         let old = self.world.get_block(pos);
-        self.world.set_block(pos, block);
+        self.world.set_block_state(pos, block, state);
         self.refresh_column_top(pos);
         let was_emitter = emitter_level(&self.registry, old);
         let is_emitter = emitter_level(&self.registry, block);
@@ -1051,6 +1062,18 @@ mod tests {
         }
         let empty = world.drop_mesh(&crate::entities::DroppedItems::new());
         assert!(empty.0.is_empty() && empty.1.is_empty());
+    }
+
+    #[test]
+    fn applied_updates_keep_their_fluid_level() {
+        let mut world = render_world();
+        world.set_column(ChunkPos::new(0, 0), sample_column());
+        let pos = BlockPos::new(5, 80, 5);
+        world.set_block_state(pos, 7, 3);
+        assert_eq!(world.block_at(pos), 7);
+        assert_eq!(world.state_at(pos), 3, "the client copy mirrors the level");
+        world.set_block(pos, 1);
+        assert_eq!(world.state_at(pos), 0, "plain blocks are state-zero");
     }
 
     #[test]

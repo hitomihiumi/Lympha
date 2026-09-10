@@ -39,7 +39,9 @@ pub enum ServerMessage {
     Pong { id: u64, sent_at: Duration },
     TickReport { tick: u64, tps: f32 },
     ChunkData { pos: ChunkPos, blocks: Vec<u16> },
-    BlockUpdate { pos: BlockPos, block: u16 },
+    /// A block changed. The state rides along so fluid levels survive the
+    /// trip; plain blocks always carry zero.
+    BlockUpdate { pos: BlockPos, block: u16, state: u8 },
     TimeOfDay { fraction: f32 },
     /// A world finished opening. Carries everything the client needs to place
     /// the player and set up the session.
